@@ -1,12 +1,27 @@
-"""Rich per-flake electrode generator (fet2 / fetn / fet3 / hall / hallbar).
+"""Rich per-flake electrode generator.
 
-VENDORED from the auto_pattern project's ``recognize.py`` (the dependency closure of
-``generate_electrode_polys``), imports rewired to the ``beamxplorer.electrodes`` package. This is
-the richer generator the 3-terminal-T ``pipeline.build_electrode_set`` does not cover. Output is
+Patterns: the plain metal ones ``fet2`` / ``fetn`` / ``fet3`` / ``hall``, plus the ETCHED
+devices in :data:`ETCH_SHAPES` (``hallbar`` / ``rect_bar`` / ``cross`` / ``ribbon`` /
+``corbino``), which cut a keep shape out of the flake and route its contacts out. This is the
+richer generator the 3-terminal-T ``pipeline.build_electrode_set`` does not cover. Output is
 pixel ``[col, row]`` polygons, same contract as the rest of AutoDraw.
 
-DO NOT hand-edit -- regenerate from auto_pattern with ``tools/build_sdk_generate.py`` so the two
-stay in sync. Cross-verified to produce byte-identical polygons to the source engine.
+Originally VENDORED from the auto_pattern project's ``recognize.py`` (the dependency closure of
+``generate_electrode_polys``), imports rewired to the ``beamxplorer.electrodes`` package.
+
+**This file has since DIVERGED from that source and is now maintained here.** It is no longer a
+regenerated copy -- do not overwrite it from auto_pattern, which has none of the following:
+
+* the :data:`ETCH_SHAPES` hook and every shape but ``hallbar``;
+* ``etch_around`` (etch everything except the target) and the virtual-pad synthesis;
+* ``hallbar._all_inside`` fitting shapes EXACTLY inside the flake (the vendored test only
+  approximated the margin, so it fitted bars that violated it and, on small flakes, ones that
+  hung outside the triangle entirely);
+* ``from . import census`` -- the vendored line was a top-level ``import census``, which reaches
+  OUTSIDE this package to the upstream module (and silently no-ops here).
+
+Note ``recognize.py`` in the repo root carries its OWN, still-vendored copy of this generator;
+the two are independent and it does not have the features above.
 """
 
 from __future__ import annotations
@@ -1139,14 +1154,15 @@ def _gen_hall(v, pads, wire_px, gap_px, overhang_px, wide_mult, obstacles=None,
     return {"contacts": contacts, "leads": leads, "pads": pad_rects,
             "used": used, "etch": [], "msg": ""}
 
-def _hallbar_exposure(v, extra=(), margin=8.0):
-    """The large-area etch EXPOSURE region for a Hall bar: the bounding box of the flake ``v``
-    (plus any ``extra`` polys, e.g. stray shorting components) grown by ``margin`` px. Etching
-    this region **minus** the Hall-bar keep shape (``channel``) in ONE exposure both SHAPES the
-    bar (removes the flake material outside the bar) and clears the parallel-connecting stray
-    material -- the Hall-bar shape is left UNEXPOSED as a keep-out hole (handled by the etch
-    layer's dark/inverse polarity + the keep polys; no polygon clipper needed here). Returns a
-    single closed ``[col,row]`` rectangle."""
+def _bbox_exposure(v, extra=(), margin=8.0):
+    """A large-area etch EXPOSURE rectangle: the bounding box of ``v`` (plus any ``extra``
+    polys -- stray shorting components, or the device's own electrodes) grown by ``margin`` px.
+
+    Etching this region **minus** the keep shapes (``channel``) in ONE exposure both SHAPES the
+    device (removes flake material outside the keep) and clears parallel-connecting stray
+    material -- the keep shape is left UNEXPOSED as a hole. There is no polygon clipper here
+    and none is needed: the mask is ``exposure(dt1) - keep(dt0)``, which ``gdsexport`` encodes
+    as two datatypes on the etch layer. Returns a single closed ``[col,row]`` rectangle."""
     pts = [np.asarray(v, float)]
     for p in extra:
         if p is not None and len(p) >= 2:
@@ -1156,10 +1172,202 @@ def _hallbar_exposure(v, extra=(), margin=8.0):
     y0 = float(P[:, 1].min()) - margin; y1 = float(P[:, 1].max()) + margin
     return np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], float)
 
-def _gen_hallbar(v, pads, wire_px, gap_px, overhang_px, wide_mult, obstacles=None,
-                 device_pads=None, bridge_check=None, deadline=None, n_terminals=2,
-                 rot_deg=0.0, etch_bridges=True, hall_pairs=None, channel_w=0.0,
-                 hall_spacing=None, force=False, min_clearance=None, trace=None):
+# ---------------------------------------------------------------- etch-shape hook
+#
+# An "etched" device = a KEEP shape cut out of the flake by an etch + metal contacts routed
+# from that shape to the pads. Every such device differs ONLY in the geometry it fits inside
+# the flake, so each one is just a fitter here: a function ``(v, ctx) -> shape dict`` (see
+# ``hallbar.py`` for the dict: ``protect`` = polys to KEEP, ``contacts`` = the terminals).
+# ``_gen_etched`` then does the shared work (pad assignment, routing, taper, exposure) for
+# any of them. To ADD a shape: write ``fit_<x>_in_triangle`` in hallbar.py, add a ``_shape_x``
+# adapter, and register it below -- nothing else in the pipeline changes.
+#
+# ``ctx`` carries: ``W`` (wire px), ``margin`` (px to stay inside the flake), ``channel_w``
+# (the GUI's channel-width control, used as the default channel width where a shape has one),
+# ``n_terminals`` / ``hall_pairs`` / ``hall_spacing`` (legacy scalars), and ``params`` =
+# the caller's ``shape_params`` dict (per-shape geometry overrides; all optional -- anything
+# left out is auto-fitted to the largest that fits).
+
+def _shape_hallbar(v, ctx):
+    from . import hallbar
+    p = ctx["params"]
+    if ctx["hall_pairs"] is not None:
+        n_pairs = max(1, int(round(ctx["hall_pairs"])))     # N transverse voltage-probe pairs
+    else:
+        n_pairs = 2 if int(round(ctx["n_terminals"])) >= 6 else 1      # legacy fallback
+    return hallbar.fit_hall_bar_in_triangle(
+        v, n_pairs=n_pairs, aspect=float(p.get("aspect", 3.0)), margin=ctx["margin"],
+        arm_spacing=ctx["hall_spacing"])
+
+
+def _shape_rect_bar(v, ctx):
+    p = ctx["params"]
+    from . import hallbar
+    return hallbar.fit_rect_bar_in_triangle(
+        v, width=p.get("width", ctx["channel_w"]), length=p.get("length"),
+        aspect=float(p.get("aspect", 3.0)), margin=ctx["margin"])
+
+
+def _shape_cross(v, ctx):
+    p = ctx["params"]
+    from . import hallbar
+    return hallbar.fit_cross_in_triangle(
+        v, arm_len=p.get("arm_len", p.get("length")),
+        arm_w=p.get("arm_w", ctx["channel_w"]), margin=ctx["margin"])
+
+
+def _shape_ribbon(v, ctx):
+    p = ctx["params"]
+    from . import hallbar
+    return hallbar.fit_ribbon_in_triangle(
+        v, width=p.get("width", ctx["channel_w"]), length=p.get("length"),
+        neck_w=p.get("neck_w"), neck_len=p.get("neck_len"),
+        aspect=float(p.get("aspect", 3.0)), margin=ctx["margin"])
+
+
+def _shape_corbino(v, ctx):
+    p = ctx["params"]
+    from . import hallbar
+    return hallbar.fit_corbino_in_triangle(
+        v, r_out=p.get("r_out"), r_in=p.get("r_in"),
+        slot_deg=float(p.get("slot_deg", 26.0)), margin=ctx["margin"])
+
+
+def _aim_corbino(v, ctx, g, pad_centers):
+    """Re-cut the Corbino's escape slot to point at the pad its INNER contact was actually
+    assigned (contact 0). The slot is where the inner lead leaves over bare substrate; aimed
+    anywhere else, that lead crosses the kept ring and shorts the device -- the fit can't know
+    the pad, so it guesses, and this corrects the guess once the assignment is known."""
+    from . import hallbar
+    if not pad_centers:
+        return None
+    d = np.asarray(pad_centers[0], float) - np.asarray(g["center"], float)
+    n = float(np.hypot(*d))
+    if n < 1e-6:
+        return None
+    p = ctx["params"]
+    return hallbar.fit_corbino_in_triangle(
+        v, r_out=p.get("r_out"), r_in=p.get("r_in"),
+        slot_deg=float(p.get("slot_deg", 26.0)), margin=ctx["margin"], escape_dir=d / n)
+
+
+# name -> {fit, label, fail, hard[, aim][, lead_clear_keep]}.
+#   ``hard``            a lead may never cross a pad it isn't connecting to. Every etched
+#                       device is a precision measurement -- a pad short is fatal, not
+#                       cosmetic -- so all of them fail honestly rather than fall back to a
+#                       grazing route (as ``_gen_hall`` does).
+#   ``fail``            message when the flake can't host the shape.
+#   ``aim``             optional ``(v, ctx, g, pad_centers) -> g'``: re-fit once the pad
+#                       assignment is known, for a shape whose geometry depends on where its
+#                       leads must go (the Corbino's escape slot).
+#   ``lead_clear_keep`` verify no lead crosses the KEEP material. Only for shapes whose leads
+#                       can re-enter it: the others anchor at the shape's outer extremities
+#                       and leave outward, and their contacts overlap the keep by design.
+ETCH_SHAPES = {
+    "hallbar": {"fit": _shape_hallbar, "label": "Hall bar", "hard": True,
+                "fail": "flake too small/narrow for a Hall bar (needs a large area)"},
+    "rect_bar": {"fit": _shape_rect_bar, "label": "rectangle bar", "hard": True,
+                 "fail": "flake too small/narrow for a rectangle bar of that width/length"},
+    "cross": {"fit": _shape_cross, "label": "van der Pauw cross", "hard": True,
+              "fail": "flake too small for a van der Pauw cross (needs room in 4 directions)"},
+    "ribbon": {"fit": _shape_ribbon, "label": "nanoribbon", "hard": True,
+               "fail": "flake too small/narrow for a nanoribbon of that width/neck"},
+    "corbino": {"fit": _shape_corbino, "label": "Corbino disc", "hard": True,
+                "aim": _aim_corbino, "lead_clear_keep": True,
+                "fail": "flake too small for a Corbino disc (needs a large inscribed circle)"},
+}
+
+
+def _gen_etched(v, pads, wire_px, gap_px, overhang_px, wide_mult, obstacles=None,
+                device_pads=None, bridge_check=None, deadline=None, n_terminals=2,
+                rot_deg=0.0, etch_bridges=True, hall_pairs=None, channel_w=0.0,
+                hall_spacing=None, force=False, min_clearance=None, trace=None,
+                shape="hallbar", shape_params=None):
+    """Generate any ETCHED device (see ``ETCH_SHAPES``): fit ``shape`` inside the flake, emit
+    its **channel** (the 2D material to KEEP -- everything else in the flake is etched away),
+    and route each of its contacts out to a distinct pad. Unlike the plain metal patterns
+    (``_gen_fet2`` / ``_gen_hall``), this reshapes the material.
+
+    ``shape_params`` (dict) overrides that shape's geometry (e.g. ``{"width": 20,
+    "length": 90}`` for a rectangle bar); anything omitted is auto-fitted. Pad assignment is
+    the GLOBAL min-length matching (non-crossing) and every lead is routed AROUND the pads it
+    isn't connecting to. Returns the standard result dict (+ ``channel`` / ``exposure``)."""
+    from .geometry import offset_polyline
+    v = np.asarray(v, float); W = max(0.5, wire_px); wire_w = W / 2.0
+    fail = lambda m: {"contacts": [], "leads": [], "pads": [], "used": [], "etch": [],
+                      "channel": [], "exposure": [], "msg": m}
+    spec = ETCH_SHAPES.get(shape)
+    if spec is None:
+        return fail(f"unknown etch shape '{shape}'")
+    ctx = {"W": W, "margin": max(3.0, 1.5 * W), "params": dict(shape_params or {}),
+           "channel_w": (float(channel_w) if channel_w and channel_w > 0 else None),
+           "n_terminals": n_terminals, "hall_pairs": hall_pairs, "hall_spacing": hall_spacing}
+    g = spec["fit"](v, ctx)
+    if g is None:
+        return fail(spec["fail"])
+    # Assign the terminals to pads by GLOBAL min-length matching (non-crossing, best pad
+    # subset) instead of the old order-dependent greedy that tangled ~68% of irregular layouts.
+    def _anchors_of(gg):
+        return ([np.asarray(cs["anchor"], float) for cs in gg["contacts"]],
+                [np.asarray(cs["outDir"], float) for cs in gg["contacts"]])
+
+    anchors, outdirs = _anchors_of(g)
+    asg = _assign_star(anchors, outdirs, pads)
+    if asg is None:
+        return fail(f"not enough well-placed pads for the {spec['label']} terminals "
+                    f"(needs {len(anchors)})")
+    aim = spec.get("aim")
+    if aim is not None:                             # shape depends on where its leads go
+        g2 = aim(v, ctx, g, [np.asarray(pads[j].center, float) for j in asg])
+        if g2 is not None:
+            g = g2
+            anchors, outdirs = _anchors_of(g)       # re-match: the terminals moved
+            asg = _assign_star(anchors, outdirs, pads)
+            if asg is None:
+                return fail(f"not enough well-placed pads for the {spec['label']} terminals "
+                            f"(needs {len(anchors)})")
+    used, specs, pad_rects, contacts = [], [], [], []
+    for cspec, anchor, outdir, j in zip(g["contacts"], anchors, outdirs, asg):
+        used.append(j)
+        specs.append({"anchor": anchor, "outDir": outdir, "pad": pads[j]})
+        pad_rects.append(_inflate(pads[j].bbox, overhang_px))
+        if cspec.get("poly") is not None:
+            contacts.append(np.asarray(cspec["poly"], float))   # shape drew it (disc / ring)
+        else:
+            # Contact localized at the terminal: spans its ``width`` (FULL channel width for a
+            # current contact, arm-width for a voltage arm) PERPENDICULAR to outDir, and only
+            # ~0.7*width along outDir -- so a current contact covers the channel end without
+            # running down the channel into the transverse-arm region.
+            cw = max(2.0 * wire_w, float(cspec.get("width", 2.0 * wire_w)))
+            contacts.append(offset_polyline(
+                np.vstack([anchor - 0.4 * cw * outdir, anchor + 0.3 * cw * outdir]), cw / 2.0))
+    routes, wide_half, msg = _route_avoiding_pads(specs, pads, used, pad_rects, wire_w,
+                                                  wide_mult, obstacles, deadline,
+                                                  hard=spec["hard"], force=force,
+                                                  clearance=max(wire_w, gap_px),
+                                                  min_clearance=min_clearance)
+    if msg:
+        return fail(msg)
+    leads = _taper_leads(routes, wire_w, wide_half)
+    channel = [np.asarray(pp, float) for pp in g["protect"]]
+    if spec.get("lead_clear_keep") and not force:
+        # A lead running back over the KEEP material shorts the device (a Corbino inner lead
+        # that misses its slot bridges the ring). ``aim`` should have prevented it; fail
+        # honestly rather than emit a device that measures nothing.
+        from .geometry import polygons_overlap
+        for i, lead in enumerate(leads):
+            if any(polygons_overlap(np.asarray(lead, float), ch, 0.0) for ch in channel):
+                return fail(f"lead {i + 1} would cross the {spec['label']} channel "
+                            f"(shorting it) - no pad reachable through the escape slot")
+    # Large-area exposure: the flake neighbourhood to etch, with the keep shape (channel) as
+    # the unexposed hole. generate_electrode_polys extends it with detected stray shorting
+    # material so ONE exposure shapes the device AND clears the parallel connection.
+    exposure = [_bbox_exposure(v, margin=max(8.0, 1.5 * W))]
+    return {"contacts": contacts, "leads": leads, "pads": pad_rects, "used": used,
+            "channel": channel, "exposure": exposure, "etch": [], "msg": ""}
+
+
+def _gen_hallbar(v, pads, wire_px, gap_px, overhang_px, wide_mult, **kw):
     """Hall bar = an ETCH-shaped channel + electrodes. Fits the largest proper Hall bar
     (channel L/W>=3, current pair at the ends + ``hall_pairs`` transverse arm pairs = N
     crosses along the bar; see ``hallbar.py``) inside the flake, emits its **channel**
@@ -1173,57 +1381,149 @@ def _gen_hallbar(v, pads, wire_px, gap_px, overhang_px, wide_mult, obstacles=Non
     1) so old callers are unchanged. ``hall_spacing`` (px) sets the transverse-pair
     centre-to-centre spacing (clamped to fit the bar; None = fill the central 60%). The two
     **current** contacts span the FULL channel width at the ends (real-Hall-bar geometry);
-    the voltage contacts are narrow at the arm tips. Restrictions mirror the parallel FET
-    (lead-vs-lead via ``_route_n``)."""
-    from . import hallbar
-    from .geometry import offset_polyline
-    v = np.asarray(v, float); W = max(0.5, wire_px); wire_w = W / 2.0
-    fail = lambda m: {"contacts": [], "leads": [], "pads": [], "used": [], "etch": [],
-                      "channel": [], "exposure": [], "msg": m}
-    if hall_pairs is not None:
-        n_pairs = max(1, int(round(hall_pairs)))    # N transverse voltage-probe pairs
-    else:
-        n_pairs = 2 if int(round(n_terminals)) >= 6 else 1   # legacy fallback
-    g = hallbar.fit_hall_bar_in_triangle(v, n_pairs=n_pairs, aspect=3.0,
-                                         margin=max(3.0, 1.5 * W), arm_spacing=hall_spacing)
-    if g is None:
-        return fail("flake too small/narrow for a Hall bar (needs a large area)")
-    # Assign the terminals to pads by GLOBAL min-length matching (non-crossing, best pad
-    # subset) instead of the old order-dependent greedy that tangled ~68% of irregular layouts.
-    anchors = [np.asarray(cs["anchor"], float) for cs in g["contacts"]]
-    outdirs = [np.asarray(cs["outDir"], float) for cs in g["contacts"]]
-    asg = _assign_star(anchors, outdirs, pads)
-    if asg is None:
-        return fail("not enough well-placed pads for the Hall-bar terminals")
-    used, specs, pad_rects, contacts = [], [], [], []
-    for cspec, anchor, outdir, j in zip(g["contacts"], anchors, outdirs, asg):
-        used.append(j)
-        specs.append({"anchor": anchor, "outDir": outdir, "pad": pads[j]})
-        pad_rects.append(_inflate(pads[j].bbox, overhang_px))
-        # Contact pad localized at the terminal: spans its ``width`` (FULL channel width for
-        # the two current contacts, arm-width for the voltage arms) PERPENDICULAR to outDir,
-        # and only ~0.7*width along outDir -- so a current contact covers the bar end without
-        # running down the channel into the transverse-arm region.
-        cw = max(2.0 * wire_w, float(cspec.get("width", 2.0 * wire_w)))
-        contacts.append(offset_polyline(
-            np.vstack([anchor - 0.4 * cw * outdir, anchor + 0.3 * cw * outdir]), cw / 2.0))
-    # A lead may only TERMINATE at its own pad -- route each AROUND every other pad through the
-    # free channels between them. A Hall-bar pad short is measurement-fatal, so this is HARD
-    # (honest failure if no pad-clear route exists) rather than falling back to grazing.
-    routes, wide_half, msg = _route_avoiding_pads(specs, pads, used, pad_rects, wire_w,
-                                                  wide_mult, obstacles, deadline, hard=True,
-                                                  force=force, clearance=max(wire_w, gap_px),
-                                                  min_clearance=min_clearance)
-    if msg:
-        return fail(msg)
-    leads = _taper_leads(routes, wire_w, wide_half)
-    # Large-area exposure: the flake neighbourhood to etch, with the Hall-bar keep shape
-    # (channel) as the unexposed hole. generate_electrode_polys extends it with detected stray
-    # shorting material so ONE exposure shapes the bar AND clears the parallel connection.
-    channel = [np.asarray(pp, float) for pp in g["protect"]]
-    exposure = [_hallbar_exposure(v, margin=max(8.0, 1.5 * W))]
-    return {"contacts": contacts, "leads": leads, "pads": pad_rects, "used": used,
-            "channel": channel, "exposure": exposure, "etch": [], "msg": ""}
+    the voltage contacts are narrow at the arm tips.
+
+    Thin wrapper: the Hall bar is the ``"hallbar"`` entry in :data:`ETCH_SHAPES`, so all the
+    work is :func:`_gen_etched`'s."""
+    kw.pop("shape", None)
+    return _gen_etched(v, pads, wire_px, gap_px, overhang_px, wide_mult, shape="hallbar", **kw)
+
+def _device_metal(res):
+    """Every metal poly of a result: contacts + leads + the generated pad rects."""
+    metal = [np.asarray(p, float) for p in (list(res.get("contacts") or [])
+                                            + list(res.get("leads") or []))
+             if p is not None and len(p) >= 3]
+    return metal + [_rect_poly(r) for r in (res.get("pads") or [])]
+
+
+def _etch_around_layers(v, res, *, margin, keep_metal):
+    """ETCH EVERYTHING EXCEPT THE TARGET -> ``(exposure, channel)``.
+
+    The exposure is ONE rectangle: the whole device's bounding box (the flake **and** its
+    electrodes) grown by ``margin`` px. The keeps punched out of it are the target itself --
+    the device's own keep shape when it has one (an etched ``rect_bar`` keeps its bar, not the
+    whole flake), otherwise the flake outline -- plus, when ``keep_metal`` is on, all the
+    metal. Everything else inside that rectangle is etched: neighbouring flakes, debris, and
+    any stray material that could parallel-connect the device.
+
+    Emitted through the SAME two keys as the Hall-bar etch (mask = ``exposure`` minus
+    ``channel``), so gdsexport/GUI/GDS need no new layer: no polygon clipper here, and the
+    keep reads as a hole via the etch layer's dt0/dt1 split."""
+    metal = _device_metal(res)
+    keeps = [np.asarray(p, float) for p in (res.get("channel") or [])]
+    if not keeps:                                   # plain metal pattern -> the flake IS the target
+        keeps = [np.asarray(v, float)]
+    if keep_metal:
+        keeps = keeps + metal
+    return [_bbox_exposure(v, extra=metal, margin=float(margin))], keeps
+
+
+def _terminal_seeds(v, pattern, *, W, G, n_terminals, hall_pairs, hall_spacing,
+                    shape_params, channel_w):
+    """``(anchor, outDir)`` per terminal for ``pattern``, derived WITHOUT routing -- the seed
+    for virtual-pad placement (a pad must exist before the generator can route to it, but the
+    generator is what computes the real anchors: this breaks that circle).
+
+    The seeds only need to be approximately right: the generator re-derives its own anchors
+    and the assignment machinery matches them to whatever pads exist. Returns [] if the
+    pattern can't be seeded (e.g. an etch shape that doesn't fit the flake)."""
+    v = np.asarray(v, float); cen = v.mean(0)
+    if pattern in ETCH_SHAPES:                      # the fitter knows its own terminals
+        ctx = {"W": W, "margin": max(3.0, 1.5 * W), "params": dict(shape_params or {}),
+               "channel_w": (float(channel_w) if channel_w and channel_w > 0 else None),
+               "n_terminals": n_terminals, "hall_pairs": hall_pairs,
+               "hall_spacing": hall_spacing}
+        g = ETCH_SHAPES[pattern]["fit"](v, ctx)
+        if g is None:
+            return []
+        return [(np.asarray(c["anchor"], float), np.asarray(c["outDir"], float))
+                for c in g["contacts"]]
+    edges = _triangle_edges(v)
+    if pattern == "hall":                           # mirrors _gen_hall's 6-terminal geometry
+        le = max(edges, key=lambda e: e["length"])
+        axis = le["dir"]; trans = np.array([-axis[1], axis[0]])
+        us = [float(np.dot(vv - cen, axis)) for vv in v]
+        ws = [float(np.dot(vv - cen, trans)) for vv in v]
+        umin, umax = min(us), max(us); wmin, wmax = min(ws), max(ws); L = umax - umin
+        seeds = [(cen + umin * axis, -axis), (cen + umax * axis, axis)]
+        for f in (0.30, 0.70):
+            base = cen + (umin + f * L) * axis
+            seeds += [(base + wmax * trans, trans), (base + wmin * trans, -trans)]
+        return seeds
+    # parallel families (fet2 / fetn / fet3): N contacts along the flake's longest edge,
+    # all leaving along its outward normal.
+    e = max(edges, key=lambda x: x["length"])
+    par_out = e["normal"]; sp = W + G
+    uC = float(np.dot(cen - e["v1"], e["dir"]))
+    if pattern == "fet3":                           # 2 parallel + 1 perpendicular
+        seeds = [(e["v1"] + (uC - sp / 2.0) * e["dir"], par_out),
+                 (e["v1"] + (uC + sp / 2.0) * e["dir"], par_out)]
+        e3 = min((x for x in edges if x is not e), key=lambda x: x["length"])
+        return seeds + [(e3["mid"], e3["normal"])]
+    n = 2 if pattern == "fet2" else max(2, int(round(n_terminals)))
+    return [(e["v1"] + (uC + (i - (n - 1) / 2.0) * sp) * e["dir"], par_out) for i in range(n)]
+
+
+def _decollide(centers, min_d, iters=400):
+    """Push apart pad centres until every pair is clear by ``min_d``, relaxing until stable.
+
+    Terminals of a parallel FET sit only a wire-pitch apart on one edge, so their pads land
+    on top of each other and must be spread. Pads are axis-aligned SQUARES, so clearance is
+    the CHEBYSHEV distance, not the Euclidean one: two squares of side ``w`` miss each other
+    as soon as ``|dx| >= w`` OR ``|dy| >= w``. Separating on ``hypot(dx, dy)`` would call two
+    squares 94 px apart on the diagonal "clear" while they still overlap by 20 px on both
+    axes. Each overlapping pair is pushed along its axis of least overlap (the minimum
+    translation vector), which resolves the pair by the smallest move and so keeps the pads
+    near their terminal's own lead direction."""
+    C = np.asarray(centers, float).copy(); n = len(C)
+    for _ in range(int(iters)):
+        moved = False
+        for i in range(n):
+            for j in range(i + 1, n):
+                dv = C[j] - C[i]
+                ox = min_d - abs(float(dv[0])); oy = min_d - abs(float(dv[1]))
+                if ox <= 0.0 or oy <= 0.0:
+                    continue                                # already clear on one axis
+                k = 0 if ox <= oy else 1                    # cheapest axis to separate on
+                push = 0.5 * (ox if k == 0 else oy) + 0.05
+                s = 1.0 if dv[k] >= 0 else -1.0             # (coincident -> split along +k)
+                C[i][k] -= push * s; C[j][k] += push * s
+                moved = True
+        if not moved:
+            break
+    return C
+
+
+def _virtual_pads(v, pattern, *, size, dist, W, G, overhang_px, clearance, n_terminals=2,
+                  hall_pairs=None, hall_spacing=None, shape_params=None, channel_w=0.0):
+    """Synthesize contact pads for a substrate that HAS none (task 4).
+
+    One square pad of side ``size`` per terminal, placed ``dist`` px out from that terminal's
+    anchor along its own lead direction, then spread until no two INFLATED pads (the
+    ``overhang_px`` grown rect the router actually checks) come within ``clearance`` -- so the
+    leads that widen toward them cannot collide. The real router still verifies every lead, so
+    these are a *seed*, not a promise. Returns [] if the pattern can't be seeded."""
+    from .pads import Pad
+    seeds = _terminal_seeds(v, pattern, W=W, G=G, n_terminals=n_terminals,
+                            hall_pairs=hall_pairs, hall_spacing=hall_spacing,
+                            shape_params=shape_params, channel_w=channel_w)
+    if not seeds:
+        return []
+    size = float(size); dist = float(dist); h = size / 2.0
+    C = np.array([np.asarray(a, float) + dist * np.asarray(o, float) for a, o in seeds])
+    # Separate the pads as the router sees them: the INFLATED rect (size + 2*overhang), left a
+    # clear gap of ``clearance`` -- plus 2px, so a pair landing exactly on the limit isn't
+    # rejected by a float comparison.
+    C = _decollide(C, size + 2.0 * float(overhang_px) + max(float(clearance), 1.0) + 2.0)
+    out = []
+    for c in C:
+        out.append(Pad(center=np.asarray(c, float),
+                       bbox=np.array([c[0] - h, c[1] - h, size, size], float),
+                       area=size * size,
+                       corners=np.array([[c[0] - h, c[1] - h], [c[0] + h, c[1] - h],
+                                         [c[0] + h, c[1] + h], [c[0] - h, c[1] + h]], float)))
+    return out
+
 
 def generate_electrode_polys(source, v, *, pattern="fet2", pad_thresh=0.85,
                              pad_min_area_frac=0.004, overhang_px=14.0,
@@ -1231,7 +1531,11 @@ def generate_electrode_polys(source, v, *, pattern="fet2", pad_thresh=0.85,
                              obstacles=None, device_pads=None, pads=None, timeout_s=None,
                              n_terminals=2, rot_deg=0.0, etch_bridges=True,
                              avoid_particles=False, hall_pairs=None, channel_w=0.0,
-                             hall_spacing=None, force=False, min_clearance=None, trace=None):
+                             hall_spacing=None, force=False, min_clearance=None, trace=None,
+                             shape_params=None, etch_around=False, etch_margin_px=25.0,
+                             etch_keep_metal=False, virtual_pads=False,
+                             force_virtual_pads=False, virtual_pad_px=None,
+                             virtual_pad_dist_px=None):
     """Generate an electrode set for flake ``v`` (3x2 px) using the autodraw engine.
 
     Routes to the **real** bright square contact pads detected in the image
@@ -1254,6 +1558,28 @@ def generate_electrode_polys(source, v, *, pattern="fet2", pad_thresh=0.85,
     when ``etch_bridges`` is on and stray nearby material would short two leads (an
     accidental parallel connection), that material is emitted as an **etch mask** (its
     own layer) instead of rejecting the route — the etch removes the short.
+
+    **Etched shapes.** ``pattern`` also takes any key of :data:`ETCH_SHAPES` (``hallbar``,
+    ``rect_bar``, ``cross``, ``ribbon``, ``corbino``): the shape is cut out of the flake and
+    its contacts routed out. ``shape_params`` (dict) pins that shape's geometry -- e.g.
+    ``pattern="rect_bar", shape_params={"width": 20, "length": 90}`` -- and anything omitted
+    is auto-fitted to the largest that fits. Such a result carries ``channel`` (the material
+    to KEEP) and ``exposure`` (the region to etch); the mask is exposure MINUS channel.
+
+    **Etch everything except the target** (``etch_around``, default off): emit an ``exposure``
+    rectangle covering the flake AND its electrodes, grown by ``etch_margin_px``, keeping the
+    target (the flake, or the etch shape's channel if the pattern has one) as a hole --
+    everything else in that box (neighbouring flakes, debris, stray material) is etched.
+    ``etch_keep_metal`` additionally keeps the metal as holes.
+
+    **Virtual pads** (task 4) for substrates with NO contact pads. ``virtual_pads=True``
+    synthesizes pads only as a FALLBACK, when detection finds none; ``force_virtual_pads=True``
+    always uses them, ignoring any real pads. One square pad per terminal, side
+    ``virtual_pad_px``, placed ``virtual_pad_dist_px`` out along that terminal's own lead
+    direction and spread so the leads still clear each other. Both default to ``None`` = scale
+    with the flake. Note the emitted pad is grown by ``overhang_px`` like a detected one, so
+    the drawn square is ``virtual_pad_px + 2*overhang_px``. Both flags default OFF, so a
+    caller that passes none of them behaves exactly as before.
     """
     v = np.asarray(v, float); cen = v.mean(0)
     side = float(np.mean([np.hypot(*(v[i] - v[(i + 1) % 3])) for i in range(3)]))
@@ -1262,7 +1588,9 @@ def generate_electrode_polys(source, v, *, pattern="fet2", pad_thresh=0.85,
     if side < 1:
         return {**empty, "msg": "degenerate triangle"}
     gen = {"fet3": _gen_fet3, "fet2": _gen_fet2, "hall": _gen_hall,
-           "fetn": _gen_fetn, "hallbar": _gen_hallbar}.get(pattern)
+           "fetn": _gen_fetn}.get(pattern)
+    if gen is None and pattern in ETCH_SHAPES:      # every etched device shares one generator
+        gen = lambda *a, **k: _gen_etched(*a, shape=pattern, shape_params=shape_params, **k)
     if gen is None:
         return {**empty, "msg": f"unknown pattern '{pattern}'"}
     base = win if win else int(max(1000, 10 * side) if pattern == "hall"
@@ -1326,11 +1654,57 @@ def generate_electrode_polys(source, v, *, pattern="fet2", pad_thresh=0.85,
             except Exception:
                 stray = []
             if stray:
-                exposure = [_hallbar_exposure(v, extra=stray, margin=max(8.0, wire_px))] + stray
+                exposure = [_bbox_exposure(v, extra=stray, margin=max(8.0, wire_px))] + stray
+        channel = list(res.get("channel") or [])
+        if etch_around:                             # etch everything except the target
+            exposure, channel = _etch_around_layers(v, res, margin=etch_margin_px,
+                                                    keep_metal=etch_keep_metal)
         return {"contacts": res["contacts"], "leads": res["leads"], "pads": res["pads"],
-                "detected": detected, "etch": etch, "channel": res.get("channel", []),
+                "detected": detected, "etch": etch, "channel": channel,
                 "exposure": exposure,
                 "required_width": res.get("required_width"), "msg": res["msg"]}, ""
+
+    def _make_virtual():
+        """``(pads, why)``: the synthesized pad set (task 4), or ``([], why)`` when the flake
+        can't be seeded. Sizes default to the flake's own scale, so one setting works at any
+        magnification."""
+        vp = _virtual_pads(v, pattern,
+                           size=(float(virtual_pad_px) if virtual_pad_px
+                                 else max(60.0, 1.2 * side)),
+                           dist=(float(virtual_pad_dist_px) if virtual_pad_dist_px
+                                 else max(180.0, 3.0 * side)),
+                           W=wire_px, G=gap_px, overhang_px=overhang_px,
+                           clearance=max(wire_px / 2.0, gap_px if min_clearance is None
+                                         else max(gap_px, float(min_clearance))),
+                           n_terminals=n_terminals, hall_pairs=hall_pairs,
+                           hall_spacing=hall_spacing, shape_params=shape_params,
+                           channel_w=channel_w)
+        if vp:
+            return vp, ""
+        # Nothing to seed from. For an etched pattern that means the shape doesn't fit this
+        # flake -- report THAT, not "no pads", which sends the user tuning pad detection.
+        return [], (ETCH_SHAPES[pattern]["fail"] if pattern in ETCH_SHAPES
+                    else "could not place virtual pads for this flake/pattern")
+
+    # Manual override: use synthesized pads and ignore any real ones (the GUI checkbox).
+    if force_virtual_pads:
+        vp, why = _make_virtual()
+        if not vp:
+            return {**empty, "msg": why}
+        out, fail = _route_with(vp)
+        return out if out is not None else {**empty, "msg": fail}
+
+    def _fallback_virtual(fail_msg):
+        """Real pads found NONE -> synthesize them (task 4). Only when detection genuinely
+        came up empty: a flake that HAS pads but couldn't route is a routing problem, and
+        inventing pads would paper over it."""
+        if not virtual_pads or fail_msg != NO_PADS:
+            return {**empty, "msg": fail_msg}
+        vp, why = _make_virtual()
+        if not vp:
+            return {**empty, "msg": why or fail_msg}
+        out, fail = _route_with(vp)
+        return out if out is not None else {**empty, "msg": fail}
 
     # A1 fast path: caller supplied pre-detected pads (detect-once, reuse) -> filter to
     # a generous radius and route once. No per-flake pad detection (much faster).
@@ -1338,7 +1712,7 @@ def generate_electrode_polys(source, v, *, pattern="fet2", pad_thresh=0.85,
         near = [p for p in pads
                 if float(np.hypot(*(np.asarray(p.center, float) - cen))) <= max_win]
         out, fail = _route_with(near)
-        return out if out is not None else {**empty, "msg": fail}
+        return out if out is not None else _fallback_virtual(fail)
 
     # Detection path: try nearby pads first; if EVERY pad pair in the window is blocked
     # (parallel / overlap / crossing / material bridge), widen the search radius and
@@ -1356,4 +1730,4 @@ def generate_electrode_polys(source, v, *, pattern="fet2", pad_thresh=0.85,
             route_fail = fail
         if w >= max_win:                            # window already maxed -> stop expanding
             break
-    return {**empty, "msg": route_fail or NO_PADS}
+    return _fallback_virtual(route_fail or NO_PADS)

@@ -20,6 +20,7 @@ from typing import List, Optional
 import numpy as np
 
 from . import _imageops as io
+from . import generate
 from .assign import Assignment, assign_electrodes
 from .pads import Pad, detect_contact_pads
 from .route import build_electrode_set
@@ -90,8 +91,10 @@ def autodraw_electrodes(img, click_xy, *, wire_width_px=2.5, spacing_px=6,
 
 
 #: Device patterns handled by the rich generator (``generate.py``); anything else
-#: (``"3term"`` / ``None``) uses the legacy 3-terminal-T ``build_electrode_set``.
-RICH_PATTERNS = ("fet2", "fetn", "fet3", "hall", "hallbar")
+#: (``"3term"`` / ``None``) uses the legacy 3-terminal-T ``build_electrode_set``. The etched
+#: shapes are taken from the generator's own registry, so a shape added there is routable
+#: here immediately instead of silently falling through to the 3-terminal-T path.
+RICH_PATTERNS = ("fet2", "fetn", "fet3", "hall") + tuple(generate.ETCH_SHAPES)
 
 
 def detect_and_route(img, click_xy=None, *, pattern="3term", wire_width_px=2.5,
