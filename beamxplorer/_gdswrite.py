@@ -183,7 +183,7 @@ def label_polys_px(text, s, ppu, h_um=20.0):
     -- so a sliced GDS is SELF-IDENTIFYING (device number + wafer coordinate) instead of an
     anonymous shape floating at some coordinate. Reuses ``testpattern``'s stroke font. The glyph y
     is pre-reflected around the baseline so the export y-flip renders it UPRIGHT (like the pattern)."""
-    import testpattern
+    from .electrodes import testpattern
     bb = _core_bbox_px(s)
     if bb is None or not text:
         return []

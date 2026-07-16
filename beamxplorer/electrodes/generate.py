@@ -1276,7 +1276,7 @@ def generate_electrode_polys(source, v, *, pattern="fet2", pad_thresh=0.85,
     obstacles = list(obstacles or [])
     if avoid_particles:                             # R9 (OPT-IN, default off): leads bypass
         try:                                        # dust / substrate fragments (can't be
-            import census                           # etched). Tight `detect_particles`
+            from . import census                    # etched). Tight `detect_particles`
             pwin = min(max_win, max(base, 1200))    # defaults; on dense triangle maps it
             obstacles = obstacles + census.detect_particles(source, cen[0], cen[1], pwin,
                                                             exclude_tri=v)  # can cost coverage
