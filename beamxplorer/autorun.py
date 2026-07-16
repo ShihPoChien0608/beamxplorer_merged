@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import warnings
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Callable, List, Optional, Sequence, Tuple
 
 try:                       # numpy powers the whole-chip mosaic/placement math;
@@ -253,6 +254,100 @@ def M_lin_from_calib(calib) -> "np.ndarray":
     if M.shape == (2, 2):
         return M.copy()
     raise ValueError(f"expected a 2x2 or 2x3 calibration matrix, got shape {M.shape}")
+
+
+def load_calib(path) -> dict:
+    """Load a ``phase1_calib.json`` -> ``{M_lin, um_per_px, rotation_deg, ...}``.
+
+    The rig's measured camera<->stage matrix is the ONLY honest source of the
+    camera's rotation, skew and true scale. A scale-only stand-in (``M =
+    diag(upp, -upp)``) silently asserts three things the rig disproves: that the
+    camera's axes are parallel to the stage's (they sit a fraction of a degree
+    off), that col and row scale identically (they differ in the third decimal),
+    and that there is no skew. Those errors are per-tile constants, so a stitched
+    scan accumulates them into visible drift.
+
+    Returns the parsed fields plus the derived ``M_lin`` and a human-readable
+    ``summary``. Raises ``ValueError`` with a specific reason if the file is not a
+    usable calibration -- callers surface that rather than silently guessing.
+    """
+    _need_np()
+    import json
+    p = Path(path)
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise ValueError(f"no such calibration file: {p}")
+    except json.JSONDecodeError as e:
+        raise ValueError(f"not valid JSON ({e.msg} at line {e.lineno})")
+    if not isinstance(raw, dict) or "M" not in raw:
+        raise ValueError('missing the "M" key (expected a phase1_calib.json)')
+    M_lin = M_lin_from_calib(raw)
+    det = float(np.linalg.det(M_lin))
+    if not np.isfinite(det) or abs(det) < 1e-12:
+        raise ValueError(f"M is singular (det={det:g}) -- pixels would not map to stage")
+    # rotation of the camera's +col axis away from the stage's +x axis
+    rot = float(np.degrees(np.arctan2(M_lin[1, 0], M_lin[0, 0])))
+    sc_col = float(np.hypot(M_lin[0, 0], M_lin[1, 0]))
+    sc_row = float(np.hypot(M_lin[0, 1], M_lin[1, 1]))
+    upp = float(raw.get("umPerPx") or 0.5 * (sc_col + sc_row))
+    return {
+        "M_lin": M_lin, "M": np.asarray(raw["M"], float), "um_per_px": upp,
+        "rotation_deg": float(raw.get("rotation_deg", rot)),
+        "scale_col_um_px": float(raw.get("scale_col_um_px", sc_col)),
+        "scale_row_um_px": float(raw.get("scale_row_um_px", sc_row)),
+        "det": det, "residual_um": raw.get("residual_um"),
+        "n_points": raw.get("n_points"), "path": str(p),
+        "summary": (f"rot {float(raw.get('rotation_deg', rot)):+.3f} deg, "
+                    f"{upp:.4f} um/px"
+                    + (f", residual {float(raw['residual_um']):.3f} um"
+                       if raw.get("residual_um") is not None else "")),
+    }
+
+
+def M_lin_from_scale(um_per_px: float) -> "np.ndarray":
+    """The scale-only stand-in: ``diag(upp, -upp)`` (stage y up, image y down).
+
+    NOT a calibration -- it assumes zero rotation and identical col/row scale.
+    Use :func:`load_calib` with a rig-measured ``phase1_calib.json`` whenever one
+    exists; this is only for a rig that has never been calibrated.
+    """
+    _need_np()
+    u = float(um_per_px)
+    if not np.isfinite(u) or u <= 0:
+        raise ValueError(f"um_per_px must be positive and finite, got {um_per_px!r}")
+    return np.array([[u, 0.0], [0.0, -u]], float)
+
+
+def fit_M_lin_from_scan(mosaic) -> Optional["np.ndarray"]:
+    """Fit ``M_lin`` from a completed scan's own tiles -- self-calibration.
+
+    Each tile records the stage position it was grabbed at and the mosaic pixel it
+    was pasted to, so the pairs (stage delta, pixel delta) determine the map:
+    ``pixel = M_lin^-1 @ stage + const``. Least-squares over the tiles inverts to
+    ``M_lin``.
+
+    This is only meaningful for tiles whose paste offset was measured by phase
+    correlation (``refined``). A tile that fell back to M-anchoring was PLACED by
+    the very matrix being fitted, so including it just returns that matrix -- the
+    fit would confirm itself. Returns ``None`` when fewer than 3 refined,
+    non-collinear tiles exist (the usual case on a periodic pad lattice, where
+    the correlation cannot lock).
+    """
+    _need_np()
+    tiles = [t for t in getattr(mosaic, "tiles", []) if t.get("refined")]
+    if len(tiles) < 3:
+        return None
+    px = np.array([np.asarray(t["off"], float) for t in tiles])
+    st = np.array([np.asarray(t["stage"], float) for t in tiles])
+    px = px - px.mean(axis=0)
+    st = st - st.mean(axis=0)
+    if np.linalg.matrix_rank(st, tol=1e-9) < 2:      # collinear stage moves
+        return None
+    M_inv, *_ = np.linalg.lstsq(st, px, rcond=None)  # stage -> pixel
+    if abs(np.linalg.det(M_inv)) < 1e-12:
+        return None
+    return np.linalg.inv(M_inv).T
 
 
 # --------------------------------------------------------------- registration primitive
@@ -547,6 +642,7 @@ def stitch_scan(bx, calib, *, grid: Tuple[int, int] = (2, 2),
         # with pix0 (tile-0 centre) provisionally at the frame centre.
         pred_centre = centre + M_inv @ (s_meas - s0)
         off = pred_centre - centre                         # top-left paste offset (pre-canvas)
+        refined = False
         if refine and prev_img is not None:
             # register measures the CONTENT shift (img_k = prev shifted by +[dcol,drow]);
             # a +content-shift means the tile's paste offset moves the OPPOSITE way, so the
@@ -558,11 +654,19 @@ def stitch_scan(bx, calib, *, grid: Tuple[int, int] = (2, 2),
             clamp = 0.15 * min(h, w)
             if conf >= refine_conf and np.all(np.abs(resid) <= clamp):
                 off = prev_off + meas_rel                  # register-refined, chained from prev
+                refined = True
+            # `refined` is recorded per tile because it decides what this scan can
+            # be trusted for: a rejected tile is placed by M alone, so it inherits
+            # whatever M gets wrong (see fit_M_lin_from_scan). On a periodic pad
+            # lattice the correlation has many near-equal peaks and is usually
+            # rejected here -- which is exactly when M must be a real calibration.
             ev("tile", index=k, ix=ix, iy=iy, conf=round(conf, 1),
+               refined=refined,
                resid=(round(float(resid[0]), 2), round(float(resid[1]), 2)))
         else:
             ev("tile", index=k, ix=ix, iy=iy)
-        tiles.append({"ix": ix, "iy": iy, "img": img_k, "off": off, "stage": s_meas})
+        tiles.append({"ix": ix, "iy": iy, "img": img_k, "off": off, "stage": s_meas,
+                      "refined": refined})
         prev_img, prev_off, prev_stage = img_k, off, s_meas
 
     if not tiles:
@@ -586,7 +690,15 @@ def stitch_scan(bx, calib, *, grid: Tuple[int, int] = (2, 2),
     # tile 0 (grabbed at s0) centre pixel in the canvas -> the affine anchor
     i0 = next(i for i, t in enumerate(tiles) if np.allclose(t["stage"], tiles[0]["stage"]))
     pix_ref = tl[i0] + centre
-    ev("stitched", size=(W, H), tiles=len(tiles))
+    n_ref = sum(1 for t in tiles if t["refined"])
+    ev("stitched", size=(W, H), tiles=len(tiles), refined=n_ref)
+    if refine and len(tiles) > 1 and n_ref == 0:
+        # Every tile was placed by M alone. That is fine IF M is a measured
+        # calibration, and drift IF it is the scale-only stand-in -- so say so
+        # rather than let the mosaic look equally trustworthy either way.
+        ev("scan", warning=("phase correlation locked on no tile (periodic or "
+                            "low-texture field): tile placement rests entirely "
+                            "on the calibration M"))
     return MosaicMap(image=canvas, M_lin=M_lin, pix_ref=np.asarray(pix_ref, float),
                      stage_ref=tiles[0]["stage"], um_per_px=float(upp),
                      fov_hw=(int(h), int(w)),

@@ -33,6 +33,12 @@ autodraw = [
     "scipy>=1.7",          # electrodes detection/geometry
     "scikit-image>=0.19",  # electrodes detection
     "matplotlib>=3.4",     # electrodes.harness + recognize.py interactive GUIs
+    # The DEFAULT image-op backend (electrodes._imageops) and the primary
+    # contact-pad detector. Strictly optional at runtime -- both fall back to the
+    # scipy/skimage path automatically if it is missing -- but the fallback is
+    # ~20% slower on detection and reverts pad finding to a global threshold, so
+    # it ships in the extra. See _imageops.cv2_backend_status().
+    "opencv-python>=4.6",
 ]
 # GDS export via gdstk. OPTIONAL — beamxplorer.autodraw.write_gds falls back to
 # the pure-Python beamxplorer._gdswrite when gdstk is absent (gdstk has no wheel

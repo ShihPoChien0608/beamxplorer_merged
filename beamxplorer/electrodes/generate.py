@@ -75,7 +75,9 @@ def detect_pads_in_region(source, x0, x1, y0, y1, *, pad_thresh=0.85,
             continue                                   # clipped by box edge
         pads.append(Pad(center=p.center + [x0, y0],
                         bbox=np.array([bx + x0, by + y0, bw, bh]), area=p.area,
-                        corners=p.corners + [x0, y0]))
+                        corners=p.corners + [x0, y0],
+                        angle=p.angle, source=p.source, score=p.score,
+                        clipped=p.clipped))
     return pads
 
 def _detect_pads_near(source, cen, side, *, pad_thresh, pad_min_area_frac, win):
@@ -1276,7 +1278,7 @@ def generate_electrode_polys(source, v, *, pattern="fet2", pad_thresh=0.85,
     obstacles = list(obstacles or [])
     if avoid_particles:                             # R9 (OPT-IN, default off): leads bypass
         try:                                        # dust / substrate fragments (can't be
-            import census                           # etched). Tight `detect_particles`
+            from . import census                    # etched). Tight `detect_particles`
             pwin = min(max_win, max(base, 1200))    # defaults; on dense triangle maps it
             obstacles = obstacles + census.detect_particles(source, cen[0], cen[1], pwin,
                                                             exclude_tri=v)  # can cost coverage

@@ -242,6 +242,20 @@ class AutoDrawTab(Tab):
         self._overlap = W.LabeledField(sec.body, "Overlap", unit="%",
                                        width=8, initial="30")
         self._overlap.pack(fill="x")
+        # Camera<->stage calibration. Without a measured one the scan can only
+        # assume the camera is square to the stage, and every tile inherits that
+        # error -- so the path is a first-class field, not a hidden default.
+        self._calib = W.LabeledField(sec.body, "Calibration", unit="",
+                                     width=22, initial="")
+        self._calib.pack(fill="x")
+        cbrow = ttk.Frame(sec.body, style="Card.TFrame")
+        cbrow.pack(fill="x")
+        ttk.Button(cbrow, text="Browse…", style="TButton",
+                   command=self._pick_calib).pack(side="left")
+        self._calib_prov = ttk.Label(cbrow, text="none — assumes no rotation",
+                                     style="Muted.TLabel", wraplength=200,
+                                     justify="left")
+        self._calib_prov.pack(side="left", padx=(T.PAD, 0))
         brow = ttk.Frame(sec.body, style="Card.TFrame")
         brow.pack(fill="x", pady=(T.PAD_S, 0))
         self._scan_btn = ttk.Button(brow, text="Scan Chip", style="Accent.TButton",
@@ -251,6 +265,53 @@ class AutoDrawTab(Tab):
             sec.body, text="Connect to the rig, then scan. Moves the stage only "
             "— no laser.", style="Muted.TLabel", wraplength=240, justify="left")
         self._scan_note.pack(anchor="w", pady=(T.PAD_S, 0))
+        self._autoload_calib()
+
+    # ------------------------------------------------------- calibration
+
+    def _autoload_calib(self):
+        """Pre-fill the calibration field from the usual locations, if one exists."""
+        from pathlib import Path
+        here = Path(__file__).resolve().parents[3]
+        for cand in (here / "phase1_calib.json", here / "notebooks" / "phase1_calib.json"):
+            if cand.is_file():
+                self._calib.var.set(str(cand))
+                self._show_calib(str(cand))
+                return
+
+    def _pick_calib(self):
+        path = filedialog.askopenfilename(
+            title="Open camera↔stage calibration (phase1_calib.json)",
+            filetypes=[("Calibration JSON", "*.json"), ("All", "*")])
+        if path:
+            self._calib.var.set(path)
+            self._show_calib(path)
+
+    def _load_calib(self):
+        """``(M_lin, note)`` from the calibration field, or ``(None, reason)``."""
+        ar = self._mods.get("autorun")
+        path = self._calib.get()
+        if not path:
+            return None, "no calibration set"
+        if ar is None:
+            return None, "beamxplorer.autorun unavailable"
+        try:
+            info = ar.load_calib(path)
+        except Exception as e:
+            return None, str(e)
+        return info, ""
+
+    def _show_calib(self, path=None):
+        """Reflect the calibration's provenance in the UI -- measured vs assumed."""
+        info, why = self._load_calib()
+        if info is None:
+            self._calib_prov.configure(
+                text=("none — assumes no rotation" if why == "no calibration set"
+                      else f"unusable: {why}"),
+                foreground=T.MUTED if why == "no calibration set" else T.RED)
+            return None
+        self._calib_prov.configure(text=info["summary"], foreground=T.GREEN)
+        return info
 
     # ----------------------------------------------------------- scan / stitch
 
@@ -278,16 +339,36 @@ class AutoDrawTab(Tab):
             self.bridge.log("Grid must be like '2x2'; overlap a percent", "warn")
             self._scan_note.configure(text="Bad grid/overlap.", foreground=T.RED)
             return
-        upp = self._upp.get_float(self._um_per_px)
-        if not upp or upp <= 0:
-            self._scan_note.configure(text="Set a valid µm/px scale first.",
-                                      foreground=T.AMBER)
-            return
         np = self._mods["np"]
         bx = self.bridge.bx
-        # Camera-pixel → stage-micron map. Without a full calibration we use a
-        # rotation-free diagonal from the µm/px scale (stage y up, image y down).
-        M = np.array([[upp, 0.0, 0.0], [0.0, -upp, 0.0]], float)
+        # Camera-pixel → stage-micron map. PREFER the rig-measured calibration:
+        # it carries the camera's true rotation, skew and per-axis scale. The
+        # scale-only fallback asserts the camera is exactly square to the stage,
+        # which no real rig is — and since stitch_scan anchors every tile with
+        # this matrix (the phase-correlation refinement is routinely rejected on
+        # a periodic pad lattice), that assumption drifts the mosaic tile by tile.
+        info, why = self._load_calib()
+        if info is not None:
+            M = info["M"]
+            upp = float(info["um_per_px"])
+            self._um_per_px = upp
+            self._upp.set(f"{upp:g}")
+            self._upp_prov.configure(text="from calibration", foreground=T.GREEN)
+            self.bridge.log(f"scan: calibration {info['summary']}", "info")
+        else:
+            upp = self._upp.get_float(self._um_per_px)
+            if not upp or upp <= 0:
+                self._scan_note.configure(
+                    text="Set a valid µm/px scale, or load a calibration.",
+                    foreground=T.AMBER)
+                return
+            M = ar.M_lin_from_scale(upp)
+            if why != "no calibration set":
+                self.bridge.log(f"scan: calibration unusable ({why}) — "
+                                f"falling back to scale only", "warn")
+            self.bridge.log("scan: no calibration — assuming zero camera rotation; "
+                            "tiles may drift", "warn")
+        self._show_calib()
 
         self._scan_btn.state(["disabled"])
         self._grab_btn.state(["disabled"])
@@ -329,7 +410,11 @@ class AutoDrawTab(Tab):
             cx, cy = (w - 1) / 2.0, (h - 1) / 2.0
             s = np.asarray(mosaic.stage_of((cx, cy)), float).ravel()
             self._grab_pos = {"x": float(s[0]), "y": float(s[1])}
-            upp = float(abs(mosaic.M_lin[0, 0])) or float(mosaic.um_per_px)
+            # µm/px is the LENGTH of the mapped +col axis, not M_lin[0,0]: with a
+            # rotated camera the scale is split across both components of the
+            # column (and [0,0] alone would read ~0 on a 90°-mounted camera).
+            upp = float(np.hypot(mosaic.M_lin[0, 0], mosaic.M_lin[1, 0])) \
+                or float(mosaic.um_per_px)
             self._um_per_px = upp
             self._upp.set(f"{upp:g}")
             self._upp_prov.configure(text="from scan", foreground=T.GREEN)
