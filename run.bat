@@ -94,7 +94,7 @@ echo.
 echo   ============== BeamXplorer (merged) ==============
 echo     1^) Cockpit GUI            ^(connect rig %GUI_HOST%:%GUI_PORT%^)
 echo     2^) Cockpit GUI            ^(offline simulator^)
-echo     3^) Recognition GUI        ^(click flakes -> electrodes^)
+echo     3^) Recognition GUI        ^(click flakes -^> electrodes^)
 echo     4^) Generate pattern       ^(2/N-term FET, Hall bar - wizard^)
 echo     5^) Electrode CLI          ^(python -m beamxplorer.electrodes^)
 echo     6^) Project shell          ^(venv prompt^)
