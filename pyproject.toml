@@ -1,0 +1,66 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "beamxplorer"
+version = "0.4.0"
+description = "BeamXplorer / LaserLitho client + AutoDraw electrode-routing engine (merged package)"
+readme = "README.md"
+requires-python = ">=3.9"
+authors = [{ name = "Nanyte Pte Ltd" }]
+license = { text = "Proprietary" }
+keywords = ["lithography", "laser", "electrodes", "2D materials", "BeamXplorer", "AutoDraw"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering",
+    "Operating System :: Microsoft :: Windows",
+]
+# The core API client is dependency-free (`import beamxplorer` pulls in nothing).
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7",
+    "pytest-timeout>=2",
+]
+# Extras for the AutoDraw engine (beamxplorer.electrodes) + the recognition
+# front-end (recognize.py) + the cockpit's AutoDraw workbench tab. Kept out of
+# the core client so `import beamxplorer` stays dependency-free.
+autodraw = [
+    "numpy>=1.20",
+    "pillow>=9",
+    "scipy>=1.7",          # electrodes detection/geometry
+    "scikit-image>=0.19",  # electrodes detection
+    "matplotlib>=3.4",     # electrodes.harness + recognize.py interactive GUIs
+]
+# GDS export via gdstk. OPTIONAL — beamxplorer.autodraw.write_gds falls back to
+# the pure-Python beamxplorer._gdswrite when gdstk is absent (gdstk has no wheel
+# on some Python versions, e.g. 3.14), so the base install never needs it.
+gds = ["gdstk>=0.9"]
+# Deep-learning recogniser backends (method='dl'). All import-guarded — the
+# head-less core runs without any of these; install an extra to enable a backend.
+dl = ["opencv-python>=4.6", "onnxruntime>=1.15"]
+dl-sam = ["opencv-python>=4.6", "torch>=1.13", "segment-anything>=1.0"]
+dl-fastsam = ["opencv-python>=4.6", "ultralytics>=8.1"]
+
+[project.scripts]
+# Cockpit GUI over the whole external API (`--sim` runs fully offline).
+beamxplorer-gui = "beamxplorer.gui.__main__:main"
+# The AutoDraw electrode CLI/GUI (Python port of MATLAB dev/Autodraw).
+autodraw = "beamxplorer.electrodes.__main__:main"
+
+[tool.setuptools]
+# recognize.py is a top-level recognition front-end (imports beamxplorer.electrodes).
+py-modules = ["recognize"]
+
+[tool.setuptools.packages.find]
+include = ["beamxplorer*"]
+
+[tool.setuptools.package-data]
+# Bundled brand fonts (OFL) + the app icon, loaded process-private at runtime.
+"beamxplorer.gui" = ["assets/*.png", "assets/fonts/*.ttf", "assets/fonts/*.txt"]
+# The portable default chip image, the 3-terminal geometry contract, and the
+# pre-trained flake classifier model (inference needs no training dataset).
+"beamxplorer.electrodes" = ["data/*.bmp", "spec_3_terminal.md",
+                            "flake_classifier.json"]

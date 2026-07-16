@@ -1,0 +1,4 @@
+# demo / run artifacts produced by executing the notebooks
+_out/
+.ipynb_checkpoints/
+__pycache__/
