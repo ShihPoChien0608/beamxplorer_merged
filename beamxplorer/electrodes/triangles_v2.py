@@ -241,7 +241,7 @@ def segment_triangles(img_d, *, min_area=300, max_area_frac=0.12, grid_thresh=0.
     # (i.e. not already covered by an accepted clean single). This is the recall
     # win on dense touching-triangle fields. Spacing auto-scales to the typical
     # flake inradius (median DT peak) so it separates without shredding.
-    dist = ndi.distance_transform_edt(mask_union)
+    dist = io.distance_transform(mask_union)
     if split_min_dist is None:
         pk = dist[dist > 1]
         typ = float(np.median(pk)) if pk.size else 6.0

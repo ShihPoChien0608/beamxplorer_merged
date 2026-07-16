@@ -75,7 +75,9 @@ def detect_pads_in_region(source, x0, x1, y0, y1, *, pad_thresh=0.85,
             continue                                   # clipped by box edge
         pads.append(Pad(center=p.center + [x0, y0],
                         bbox=np.array([bx + x0, by + y0, bw, bh]), area=p.area,
-                        corners=p.corners + [x0, y0]))
+                        corners=p.corners + [x0, y0],
+                        angle=p.angle, source=p.source, score=p.score,
+                        clipped=p.clipped))
     return pads
 
 def _detect_pads_near(source, cen, side, *, pad_thresh, pad_min_area_frac, win):
