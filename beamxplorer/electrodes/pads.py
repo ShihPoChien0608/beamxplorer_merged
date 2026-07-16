@@ -68,7 +68,9 @@ class Pad:
     corners: 4x2 axis-aligned bbox corners (clockwise from top-left)
     angle  : ``minAreaRect`` rotation in degrees (0.0 on the fallback path)
     source : ``"threshold"`` (measured, global cut), ``"adaptive"`` (measured,
-             cv2 ensemble) or ``"grid"`` (recovered from the pad lattice)
+             cv2 ensemble), ``"grid"`` (recovered from the pad lattice) or
+             ``"virtual"`` (not on the chip at all -- synthesized by
+             ``generate._virtual_pads`` for a substrate that has no pads)
     score  : detection confidence in [0, 1]. Measured pads score their geometric
              crispness (rect fill x squareness); pads recovered from the lattice
              score their local contrast relative to the confident pads' median.

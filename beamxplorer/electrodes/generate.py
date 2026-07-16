@@ -1517,11 +1517,17 @@ def _virtual_pads(v, pattern, *, size, dist, W, G, overhang_px, clearance, n_ter
     C = _decollide(C, size + 2.0 * float(overhang_px) + max(float(clearance), 1.0) + 2.0)
     out = []
     for c in C:
+        # source="virtual": these were INVENTED, not seen. The field's default ("threshold")
+        # would claim they were measured off the frame, and anything telling real pads from
+        # synthesized ones -- an overlay, a bench report -- would have no way to know better.
+        # score stays 1.0: as on the cv2-free path that means "no such measure", not
+        # confidence; there is no detection here to be confident about.
         out.append(Pad(center=np.asarray(c, float),
                        bbox=np.array([c[0] - h, c[1] - h, size, size], float),
                        area=size * size,
                        corners=np.array([[c[0] - h, c[1] - h], [c[0] + h, c[1] - h],
-                                         [c[0] + h, c[1] + h], [c[0] - h, c[1] + h]], float)))
+                                         [c[0] + h, c[1] + h], [c[0] - h, c[1] + h]], float),
+                       source="virtual"))
     return out
 
 
