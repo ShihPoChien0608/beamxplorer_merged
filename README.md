@@ -110,6 +110,7 @@ The same patterns are available **interactively in the cockpit's AutoDraw tab**
 |---|---|---|---|
 | **v2** (default) | Robust *classical* ensemble (multi-threshold + watershed + RANSAC 3-line fit) | Clean / dense / touching triangles | base |
 | **v1** | Simple *classical* threshold + centroid-angular vertex pick | Well-isolated equilateral flakes | base |
+| **smart** | Click → flood segment → traced outline (`smartselect`) | **Non-triangle / irregular targets** (the router still gets a triangle proxy) | base |
 | **opencv** | `cv2.grabCut` mask segmenter → triangle | Irregular / overlapping / broken flakes | `[dl]` |
 
 v1 and v2 are both pure numpy/scipy/scikit-image (no OpenCV). **opencv** is the

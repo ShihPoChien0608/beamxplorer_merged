@@ -1,0 +1,187 @@
+# CLAUDE.md
+
+Guidance for Claude Code (claude.ai/code) working in this repository.
+
+## What this is
+
+**BeamXplorer (merged)** — one stand-alone app combining the BeamXplorer/LaserLitho **API client**,
+the **NANYTE cockpit GUI** (Tk), and the **AutoDraw electrode engine**. User-facing docs are in
+[`README.md`](README.md) (launcher, patterns, install); this file is the stuff that bites.
+
+**This repo OWNS the electrode engine (since 2026-07-16).** `C:\Users\Nanyte\Desktop\auto_pattern`
+is a **FROZEN REFERENCE** — read it for history/parity, never sync *from* it. Its
+`tools/build_sdk_generate.py` used to vendor auto_pattern → here; that direction is now backwards and
+would silently replace newer code with older (this repo's `_imageops.py` is 718 lines vs 350 there,
+`pads.py` 379 vs 68, and `generate.py` would be regenerated from an `auto_pattern/recognize.py` that
+has **zero** `ETCH_SHAPES`/`virtual_pads`). The script is retired and refuses to run. Moving engine
+work the other way is a **hand port**.
+
+## The stand-alone invariant
+
+**`import autodraw` MUST FAIL from a clean env.** Same for the modules that were rewired during the
+port: `census`, `smartselect`, `gdsexport`, `hallbar`, `coordmap`, `testpattern`, `flake_classifier`
+— everything now under `beamxplorer/electrodes/`. The correct form is relative: `from . import census`.
+
+**Two reasons a naive check reports a false PASS — both have already happened:**
+
+1. **auto_pattern's venv cannot see a violation.** It has auto_pattern pip-installed *editable*, so
+   `site-packages/__editable__.autodraw_electrodes-0.1.0.pth` puts a `_EditableFinder` on
+   `sys.meta_path` mapping `autodraw` → the reference repo. `import autodraw` **always succeeds**
+   there regardless of this repo's code. **This repo's own `.venv` is a clean env** and does raise
+   `ImportError` — use it for the runtime half.
+2. **Lazy imports evade any runtime check.** The real violation found on 2026-07-16 was
+   `import census` *inside a function body* in `generate.py`, reached only when
+   `avoid_particles=True`. No import smoke test executes it; it raises `ModuleNotFoundError` on a
+   user's machine the first time they tick that box.
+
+So verify **statically**: AST-scan `beamxplorer/` + `recognize.py` for absolute `Import`/`ImportFrom`
+of any name in `beamxplorer/electrodes/*.py` (plus `autodraw`), at any nesting depth. Relative
+imports (`level > 0`) are the correct ported form. Do not hand-maintain the forbidden list — derive
+it from the directory, or it rots (an early hand-written list omitted `testpattern` and missed a real
+`import testpattern` in `_gdswrite.py`).
+
+## Commands
+
+`run.bat` is the single launcher and self-bootstraps `.venv` **on first launch only**:
+
+```bat
+run.bat                 REM interactive menu
+run.bat gui [--sim]     REM cockpit GUI (--sim = offline simulator, no rig)
+run.bat recognize       REM recognition GUI (click flakes -> electrodes)
+run.bat pattern         REM pattern-generation wizard
+run.bat autogen map.bmp --optimize --out overlay.png     REM headless batch
+run.bat electrodes      REM AutoDraw electrode CLI
+```
+
+### Which venv — they are NOT interchangeable
+
+| | this repo's `.venv` | `auto_pattern\.venv` |
+|---|---|---|
+| `import autodraw` | **fails** (clean env) ✅ | **succeeds** (editable install) ❌ |
+| `pytest` | absent | present |
+| `cv2` | **absent** ⚠️ | present |
+
+- **Run the tests** with `auto_pattern\.venv\Scripts\python.exe`, cwd = this folder,
+  `PYTHONIOENCODING=utf-8`. It has pytest + cv2.
+- **Verify the stand-alone invariant** with this repo's `.venv` (or a static scan). Never with
+  auto_pattern's — it passes by construction.
+- **DO NOT delete `.venv`** (the user runs `run.bat`).
+
+⚠️ **The shipping `.venv` predates the cv2 dependency.** `pyproject.toml`'s `autodraw` extra declares
+`opencv-python>=4.6`, but the existing `.venv` was built before that and `run.bat` only bootstraps
+when `.venv` is missing. So `_imageops.cv2_backend_status()` currently reports `available: False` and
+**every image op silently falls back to the scipy/skimage path** — the fallback is by design and
+correct, just ~20% slower with weaker pad detection. Fix with `pip install -e .[autodraw]` in this
+repo's venv. Check `cv2_backend_status()` before trusting any timing measurement.
+
+```bash
+# tests (186 as of 2026-07-16)
+PYTHONIOENCODING=utf-8 /c/Users/Nanyte/Desktop/auto_pattern/.venv/Scripts/python.exe -m pytest tests/ -q
+```
+
+Always `compileall` before finishing; clean `__pycache__`/`egg-info`; keep `.venv`.
+
+## Architecture
+
+### One engine, one home
+
+`beamxplorer/electrodes/` is the **only** copy of the engine. `recognize.py` (repo root) is a
+**front-end over it** — image loading, diagnostics, autogen, GUI, CLI — and re-exports engine names
+(`recognize.generate_electrode_polys is generate.generate_electrode_polys` → `True`).
+
+This is recent and hard-won. Until 2026-07-16 `recognize.py` carried its **own 1294-line duplicate**
+of the generator (27 of 29 functions byte-identical). It was **not inert**: engine fixes had to be
+applied twice to take effect, and features landing in only the package copy meant
+`recognize.py --gui`/autogen silently built **older devices than the SDK**, with no error anywhere.
+`recognize._check_pattern_registry()` now asserts **at import** that the GUI's `ELECTRODE_PATTERNS`
+and the engine's `ETCH_SHAPES` agree — that drift is what caused the duplication, so don't weaken it.
+
+Tuning levers live **with the engine**: set `_gen._ROUTE_N_CORRIDORS` / `_gen._FETN_PITCH_FACTORS`.
+Rebinding a re-exported alias on `recognize.py` silently does nothing (the engine reads its own
+globals).
+
+### Layers
+
+- `beamxplorer/client.py`, `transport.py`, `types.py`, `errors.py` — API client, **dependency-free**.
+  Keep it that way; `import beamxplorer` must not pull numpy/cv2/torch.
+- `beamxplorer/gui/` — the Tk cockpit. `tabs/autodraw_tab.py` is the AutoDraw workbench.
+- `beamxplorer/electrodes/` — the engine (see below).
+- `beamxplorer/prefs.py` — per-user params/feedback. `beamxplorer/project.py` — `.adproj` save/load.
+- `beamxplorer/autodraw.py`, `autorun.py`, `_gdswrite.py` — px→µm, multi-site, pure-Python GDS.
+
+### Engine internals
+
+- `pipeline.py` / `harness.py` are **SDK-adapted** — they differ from auto_pattern deliberately.
+- `_imageops.py` — the MATLAB IPT shim (`adapthisteq`, `imbinarize`, `strel`, watershed…). These are
+  **behavioural, not bit-exact** equivalents. **cv2 is the default backend** behind a decorator that
+  falls back per call, on any exception, and when cv2 is absent. `BX_IMAGEOPS_CV2`
+  (`none`/`all`/name-list) toggles per function. 12 ops are cv2-backed; **3 were deliberately
+  reverted on measured evidence** — `longest_boundary` (cv2 traces integer pixel centres where
+  marching squares interpolates → vertices pull inward → −14 good triangles), `otsu` (0.9×) and
+  `convex_hull_xy` (0.8× — both *slower* than scipy). The benchmark table is in the module docstring.
+  Don't "finish the job" by re-enabling them without re-measuring.
+- **Detection paths:** `v2` (default; robust classical ensemble + watershed + RANSAC 3-line fit),
+  `v1` (simple classical), `smart` (irregular/non-triangle targets via `smartselect`), `opencv`
+  (`cv2.grabCut` click-to-mask), `dl` (optional ONNX/SAM backends, import-guarded).
+- **Etch shapes** are a registry: `ETCH_SHAPES[name]` → fitter. Adding one = a `fit_*_in_triangle` in
+  `hallbar.py` + an adapter + a registry entry. `hallbar` is just another entry — that's the proof
+  the hook is real. The GUI builds its selector *from* the registry, so a new shape needs no tab edit.
+- **The substrate grid is NOT a target.** The wafer maps have a periodic array of bright squares with
+  darker cross-shaped channels — the chip's fiducial/etch grid. Detectors mask it out
+  (`grid_mask` from `img_d > grid_thresh`, default `0.80`). Never report grid squares/crosses as
+  flakes.
+
+## Ratified decisions — do NOT silently "fix" these
+
+Signed off 2026-07-16. Each looks like a bug to a fresh reader; each is deliberate:
+
+- **`virtual_pads` defaults OFF.** Synthesis was *specified* as automatic when pad detection finds
+  nothing, so brief-vs-code reads as a bug and it's a one-word change. Defaulting it ON converts
+  today's honest "no contact pads detected" refusals into devices routed to pads **that are not on
+  the chip**, moving autogen coverage for every existing caller. The GUI exposes it; the caller chooses.
+- **Corbino is slotted, not a closed annulus** (`slot_deg`, default 26°). A closed ring isn't
+  fabricable in this single-metal-layer flow — the inner lead can't escape without a crossover.
+- **Hall bars are ~17% shorter than pre-2026-07-16.** `hallbar._all_inside` used to pull each corner
+  `margin` px toward the centroid *before* testing, so shapes protruding by less than `margin`
+  passed. It's now an exact per-edge distance test. The shrink is the margin finally being honoured,
+  not a routing regression (at 1.2× scale the exact fit returns the identical bar).
+
+## Conventions to preserve
+
+- **Coordinates are `[x, y] == [col, row]`, 0-based.** Polygons are `Nx2`; the last vertex implicitly
+  closes to the first. Output is **pixels** — px→µm→GDS is a separate layer.
+- **MATLAB parity in the engine core.** This is a port of `dev/Autodraw`; check the MATLAB semantics
+  before "fixing" deterministic geometry/pad/assignment/routing. Batch detectors are intentionally
+  behavioural, so small count drift vs MATLAB is expected.
+- **No silent fudging.** Feasibility failures (triangle too narrow, perp landing wrong side,
+  clearance unreachable, shorted Corbino) return explicit messages. A wrong answer that looks
+  confident is worse than an honest refusal — see the fiducial bug below.
+- **matplotlib and tkinter are optional and lazily imported.** The headless API needs only
+  numpy/scipy/scikit-image/pillow.
+- **Loading a project REDRAWS saved geometry; it never re-routes.** A re-route regenerates the
+  machine's answer and silently discards the operator's hand corrections. There's a test that fails
+  if a load calls the generator at all — keep it.
+
+## Gotchas
+
+- **GBK console.** The user's Windows console is cp936: `print()` of an em-dash, `△` or `…` raises
+  `UnicodeEncodeError` (`µ` *is* in GBK). Keep stdout ASCII-ish; test with `PYTHONIOENCODING=gbk`.
+- **Headless Tk testing.** Drive a withdrawn root + `CockpitApp(..., autoconnect=False)`; call
+  methods directly. **Never** `mainloop`; **never** trigger a `messagebox` — a real modal blocks
+  forever. Monkeypatch `messagebox.*` to no-ops first.
+- **A garbage fit that passes silently is the worst failure mode.** `detect_crosses` defaults to
+  `polarity="dark"`, but this chip's fiducials are **bright** — it found 64 spurious peaks, and
+  `fit_grid` then happily returned a 29×26 lattice with 24 px residual and no complaint. That would
+  produce confidently wrong chip-relative site IDs, discoverable only *after* the sample is unmounted
+  — when re-finding the device is impossible. Hence `polarity="auto"` + a residual guard
+  (`_MAX_RESIDUAL_FRAC = 0.05`; a real fit lands at 0.001 of pitch, noise at 0.33). Prefer refusing.
+- **Never hand a full ~129 MP frame to `imshow`** (matplotlib's AGG 2**23-px limit) — re-sample per
+  viewport. The maps under auto_pattern's `samples/data base/` are ~129 MP; the batch detector OOMs
+  on them full-frame, so crop or `--downscale`.
+- **`run.bat` and unescaped `>`.** A menu line `echo ... (click flakes -> electrodes)` had an
+  unescaped `>`, which cmd read as a **redirect** — every launch wrote the menu text into a file
+  literally named `electrodes)`. Escape as `-^>` in batch echoes.
+- **Docs drift is the recurring bug here.** Both of 2026-07-16's most dangerous problems were
+  documentation, not code: a doc claiming the vendoring script was safely inert when it was repointed
+  and armed, and a `generate.py` header saying "DO NOT hand-edit — regenerate from auto_pattern" for
+  a tool that would have wiped 500 lines. When you change a mechanism, change what claims it.
