@@ -47,6 +47,39 @@ def _pt_in_tri(p, v) -> bool:
     has_pos = (d1 > 0) or (d2 > 0) or (d3 > 0)
     return not (has_neg and has_pos)
 
+def _pt_in_poly(p, poly) -> bool:
+    """True if ``p=(x,y)`` is inside polygon ``poly`` (Nx2), by even-odd ray
+    casting. Pure Python on purpose: this module must import with the autodraw
+    extras absent (that is what the degraded UI is for), so no numpy here."""
+    if poly is None or len(poly) < 3:
+        return False
+    x, y = float(p[0]), float(p[1])
+    inside = False
+    n = len(poly)
+    j = n - 1
+    for i in range(n):
+        xi, yi = float(poly[i][0]), float(poly[i][1])
+        xj, yj = float(poly[j][0]), float(poly[j][1])
+        if (yi > y) != (yj > y) and \
+                x < (xj - xi) * (y - yi) / (yj - yi) + xi:
+            inside = not inside
+        j = i
+    return inside
+
+
+def _poly_area(poly) -> float:
+    """Shoelace area of ``poly`` (Nx2)."""
+    n = len(poly)
+    if n < 3:
+        return 0.0
+    a = 0.0
+    for i in range(n):
+        x1, y1 = float(poly[i][0]), float(poly[i][1])
+        x2, y2 = float(poly[(i + 1) % n][0]), float(poly[(i + 1) % n][1])
+        a += x1 * y2 - x2 * y1
+    return abs(a) * 0.5
+
+
 # Set this env var to force the degraded (deps-missing) UI for screenshots.
 _FORCE_DEGRADED = "BEAMXPLORER_GUI_NO_AUTODRAW"
 
@@ -63,15 +96,21 @@ def _try_import_autodraw():
         import numpy as np
         from PIL import Image
         from beamxplorer import autodraw as ad
+        from beamxplorer import project
         from beamxplorer.electrodes import pipeline, pads
         from beamxplorer.electrodes import generate as gen
         from beamxplorer.electrodes import _imageops as io
         from beamxplorer.electrodes import (detect_contact_pads, pick_triangle,
                                             pick_triangle_by_click_v2)
         from beamxplorer.electrodes import recognizer
+        from beamxplorer.electrodes import gdsexport
+        from beamxplorer.electrodes import smartselect
+        from beamxplorer.electrodes.geometry import offset_polyline
     except Exception:
         return None
-    mods = {"np": np, "Image": Image, "ad": ad,
+    mods = {"np": np, "Image": Image, "ad": ad, "project": project,
+            "offset_polyline": offset_polyline, "gdsexport": gdsexport,
+            "smartselect": smartselect,
             "pipeline": pipeline, "pads": pads, "gen": gen, "io": io,
             "detect_contact_pads": detect_contact_pads,
             "pick_triangle": pick_triangle,
@@ -93,6 +132,31 @@ def _try_import_autodraw():
 # Canvas fits the frame into this width; taller frames scale to fit height too.
 _VIEW_W = 520
 _VIEW_H = 380
+
+# The scene's objects grouped by kind, each with a colour + visibility toggle
+# (canvas) and a GDS layer assignment (export). Mirrors the bench's
+# BUILTIN_LAYERS, but split one-per-GDS-kind so a layer maps to exactly one
+# gdsexport entry and its number can be reassigned without ambiguity.
+#
+# ``gds`` is a key into gdsexport.LAYER_MAP, or None for a view-only layer that
+# is never written (a traced outline and the detected substrate pads are
+# reference marks, not metal). ``cats`` are the geometry lists a layer draws.
+# Colours default to today's overlay palette, so the canvas looks unchanged
+# until someone recolours a layer.
+#
+# NOTE: hiding a layer only hides it. Export always writes every layer that has
+# a GDS assignment — on a litho tool, a decluttering click must never silently
+# drop metal from the mask.
+_LAYER_DEFS = [
+    # (key, name, colour, gds key, geometry categories)
+    ("target",   "Targets",       None,        "material", ("triangle",)),
+    ("outline",  "Outlines",      "#00ff9d",   None,       ("outline",)),
+    ("contact",  "Contacts",      None,        "contact",  ("contacts",)),
+    ("lead",     "Leads",         None,        "lead",     ("leads",)),
+    ("pad",      "Pads",          None,        "pad",      ("padrects",)),
+    ("detected", "Detected pads", None,        None,       ("pads",)),
+    ("etch",     "Etch",          "#d500f9",   "etch",     ("etch", "channel")),
+]
 
 
 class AutoDrawTab(Tab):
@@ -158,7 +222,10 @@ class AutoDrawTab(Tab):
         self._pan = None            # drag-pan record (see _on_press)
         self._edit = False          # "Edit routes" mode: drag electrode vertices
         self._edrag = None          # active vertex-drag {poly, ci, m}
-        self._route_forced = False  # was the in-flight route a Force route?
+        self._route_meta = {}       # params/pattern/force of the in-flight route
+        self._touchpad = False      # laptop touchpad navigation mode
+        self._img_path = None       # source image path (saved into a project)
+        self._proj_path = None      # the .adproj this session was loaded from
         self._pads = None
         self._last_click = None
         self._result = None         # the most-recently routed device (for status)
@@ -172,16 +239,21 @@ class AutoDrawTab(Tab):
         right = ttk.Frame(self, style="TFrame")
         right.pack(side="left", fill="y", padx=(T.PAD_L, 0))
 
+        self._layers = self._default_layers()
+
         self._build_canvas(left)
         self._build_source(left)
         self._build_scan(left)
         self._build_params(right)
+        self._build_layers(right)
         self._build_runstrip(right)
 
-        # Seed the param fields from this operator's saved defaults
-        # (BUILTIN <- shared admin defaults <- this user's prefs).
+        # First run: create this user's prefs seeded from the shared admin
+        # defaults, then load the params for the current pattern
+        # (BUILTIN <- admin[_default,pattern] <- user[_default,pattern]).
         try:
-            self._prefs_to_fields(prefs.effective_params())
+            prefs.ensure_user_seeded()
+            self._load_pattern_prefs()
         except Exception:
             pass
 
@@ -210,7 +282,10 @@ class AutoDrawTab(Tab):
         c.bind("<ButtonPress-2>", self._on_press_mid)
         c.bind("<B2-Motion>", self._on_motion)
         c.bind("<ButtonRelease-2>", self._on_release)
-        c.bind("<MouseWheel>", self._on_wheel)
+        c.bind("<Button-3>", self._show_elec_menu)          # route edit menu
+        c.bind("<MouseWheel>", self._on_wheel)              # mode-dependent
+        c.bind("<Shift-MouseWheel>", self._on_wheel_hpan)   # horizontal two-finger
+        c.bind("<Control-MouseWheel>", self._wheel_zoom)    # pinch / ctrl+scroll
         c.configure(takefocus=True)
         c.bind("<Enter>", lambda e: c.focus_set())
         for seq, (a, b) in {"a": (-0.2, 0), "Left": (-0.2, 0),
@@ -221,6 +296,14 @@ class AutoDrawTab(Tab):
             c.bind(key, lambda e, x=a, y=b: self._pan_key(x, y))
         c.bind("<Key-f>", lambda e: (self._fit_view(), self._repaint()))
         c.bind("<Configure>", lambda e: self._img is not None and self._repaint())
+        nav = ttk.Frame(sec.body, style="Card.TFrame")
+        nav.pack(fill="x", pady=(T.PAD_S, 0))
+        self._touch_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(nav, variable=self._touch_var, style="TCheckbutton",
+                        command=self._toggle_touchpad,
+                        text="Touchpad mode — two-finger scroll pans · Shift "
+                             "scroll = horizontal · Ctrl scroll / pinch = zoom"
+                        ).pack(side="left")
 
     def _build_source(self, parent):
         sec = W.Section(parent, "Frame Source")
@@ -403,18 +486,28 @@ class AutoDrawTab(Tab):
         self._timeout = W.LabeledField(body, "Timeout", unit="s", width=8, initial="10")
         self._etch = W.LabeledField(body, "Etch shorts", unit="0/1", width=8, initial="1")
         self._avoid = W.LabeledField(body, "Avoid particles", unit="0/1", width=8, initial="0")
+        # The MAIN panel keeps only what is tuned per flake, in this order.
         # (field, patterns it applies to) — packed in this order when visible.
         self._param_rows = [
             (self._wire, ALL), (self._gap, ALL),
             (self._overhang, RICH), (self._widen, RICH),
             (self._nterm, ("fetn",)),
             (self._hallpairs, ("hallbar",)),
-            (self._chanw, ("fet2", "fetn")),
-            (self._hallspace, ("hallbar",)),
-            (self._rot, ("fet2", "fetn")),
-            (self._padthresh, RICH), (self._timeout, RICH),
-            (self._etch, ("fet2", "fetn")),
-            (self._avoid, RICH),
+        ]
+        # Set-and-forget params live behind the Settings button instead of
+        # crowding the panel. They are still real LabeledFields parented here —
+        # never packed — so `.var` stays live and _PREF_FIELDS / _read_params /
+        # the prefs round-trip keep working untouched. The dialog just mounts
+        # entries bound to those same vars.
+        # (field, patterns, label, unit)
+        self._settings_rows = [
+            (self._chanw, ("fet2", "fetn"), "Channel width", "µm"),
+            (self._hallspace, ("hallbar",), "Hall spacing", "µm"),
+            (self._rot, ("fet2", "fetn"), "Rotation", "deg"),
+            (self._padthresh, RICH, "Pad thresh", ""),
+            (self._timeout, RICH, "Timeout", "s"),
+            (self._etch, ("fet2", "fetn"), "Etch shorts", "0/1"),
+            (self._avoid, RICH, "Avoid particles", "0/1"),
         ]
 
         # Method + Generate live at the bottom; params pack in front of them.
@@ -423,13 +516,18 @@ class AutoDrawTab(Tab):
         self._method_row.columnconfigure(0, minsize=110)
         ttk.Label(self._method_row, text="Method", style="Secondary.TLabel"
                   ).grid(row=0, column=0, sticky="w")
-        # v2 = robust classical (default); v1 = simple classical; opencv = the
-        # cv2.grabCut mask segmenter (best for irregular flakes; needs the [dl]
-        # extra's opencv-python, else it falls back to v2).
+        # v2 = robust classical (default); v1 = simple classical; smart =
+        # multi-seed flood segmenter (any shape, no triangle assumption — use it
+        # for irregular / broken / polycrystal flakes); opencv = the cv2.grabCut
+        # mask segmenter (needs the [dl] extra's opencv-python, else it falls
+        # back to v2).
         self._method = tk.StringVar(value="v2")
         ttk.Combobox(self._method_row, textvariable=self._method, width=8,
-                     state="readonly", values=("v2", "v1", "opencv")
+                     state="readonly", values=("v2", "v1", "smart", "opencv")
                      ).grid(row=0, column=1, sticky="w")
+        ttk.Button(self._method_row, text="Settings…", style="Ghost.TButton",
+                   command=self._settings_dialog
+                   ).grid(row=0, column=2, sticky="w", padx=(T.PAD, 0))
         brow = ttk.Frame(body, style="Card.TFrame")
         brow.pack(anchor="w", pady=(T.PAD, 0))
         ttk.Button(brow, text="Generate", style="Accent.TButton",
@@ -450,11 +548,23 @@ class AutoDrawTab(Tab):
                    command=self._save_my_defaults).pack(side="left")
         ttk.Button(brow3, text="Apply learned", style="Ghost.TButton",
                    command=self._apply_learned).pack(side="left", padx=(T.PAD, 0))
+        ttk.Button(brow3, text="Admin…", style="Ghost.TButton",
+                   command=self._admin_dialog).pack(side="left", padx=(T.PAD, 0))
+        brow4 = ttk.Frame(body, style="Card.TFrame")
+        brow4.pack(anchor="w", pady=(T.PAD_S, 0))
+        ttk.Button(brow4, text="Save project…", style="Ghost.TButton",
+                   command=self._save_project).pack(side="left")
+        ttk.Button(brow4, text="Open project…", style="Ghost.TButton",
+                   command=self._load_project).pack(side="left", padx=(T.PAD, 0))
 
         self._apply_pattern_visibility()
 
     def _on_pattern_change(self, event=None):
         self._apply_pattern_visibility()
+        try:                        # each pattern carries its own saved defaults
+            self._load_pattern_prefs()
+        except Exception:
+            pass
 
     def _apply_pattern_visibility(self):
         """Show only the parameters that apply to the current pattern, keeping
@@ -518,6 +628,51 @@ class AutoDrawTab(Tab):
 
         return _back(seg.triangle), _back(seg.polygon)
 
+    def _smart_triangle(self, img_u8, ix, iy):
+        """Click -> (routing TRIANGLE, real OUTLINE, label, confidence) via the
+        multi-seed flood segmenter.
+
+        The v1/v2 pickers assume the target IS a triangle and fail on anything
+        else. This one assumes nothing: it grows the connected object under the
+        click, traces its true boundary, and fits a triangle only as the
+        ROUTER'S PROXY — so irregular, broken and polycrystal flakes can be
+        selected and routed like any other. Returns ``(None, None, ...)`` if the
+        fill found nothing or ran away into the substrate."""
+        ss = self._mods["smartselect"]
+        rec = self._mods["recognizer"]
+        mask, _feats, label, conf = ss.select_and_classify(img_u8, (ix, iy))
+        if mask is None:
+            return None, None, None, 0.0
+        return (rec.mask_to_triangle(mask), rec.mask_to_polygon(mask),
+                label, float(conf))
+
+    def _trace_outline(self, img_u8, ix, iy, tri=None):
+        """Best-effort real material boundary at the click, so the classical
+        (v1/v2) pickers — which only ever return a triangle — can still show the
+        flake's actual shape.
+
+        Returns None rather than a guess: a flood can leak into the substrate,
+        and a wrong boundary drawn over the flake is worse than none. The guard
+        is that the traced polygon must contain the picked triangle's centroid,
+        which a leaked or unrelated blob generally will not."""
+        try:
+            ss = self._mods["smartselect"]
+            rec = self._mods["recognizer"]
+            mask = ss.smart_select(img_u8, (ix, iy))
+            if mask is None:
+                return None
+            poly = rec.mask_to_polygon(mask)
+        except Exception:
+            return None                    # tracing is a bonus, never fatal
+        if poly is None or len(poly) < 3:
+            return None
+        if tri is not None:
+            np = self._mods["np"]
+            c = np.asarray(tri, float).mean(0)
+            if not _pt_in_poly((float(c[0]), float(c[1])), poly):
+                return None
+        return poly
+
     def _pattern_code(self) -> str:
         lbl = self._pattern_label.get()
         for l, code in self._PATTERNS:
@@ -548,11 +703,198 @@ class AutoDrawTab(Tab):
                                    justify="left")
         self._run_note.pack(anchor="w", pady=(T.PAD_S, 0))
 
+    # ---------------------------------------------------------------- layers
+
+    def _default_layers(self):
+        """The built-in layers, seeded from the current overlay palette so the
+        canvas looks exactly as it did before layers existed."""
+        gx = self._mods["gdsexport"]
+        palette = {"target": self._MAGENTA, "contact": self._GOLD,
+                   "lead": self._GOLD, "pad": self._GOLD,
+                   "detected": self._CYAN}
+        out = []
+        for key, name, colour, gds, cats in _LAYER_DEFS:
+            out.append({
+                "key": key, "name": name,
+                "color": colour or palette.get(key, "#FFFFFF"),
+                "visible": True, "gds": gds, "cats": cats,
+                # the GDS layer NUMBER this kind writes to (reassignable)
+                "gds_num": (None if gds is None
+                            else int(gx.LAYER_MAP[gds]["layer"])),
+            })
+        return out
+
+    def _layer(self, key):
+        for lay in self._layers:
+            if lay["key"] == key:
+                return lay
+        return None
+
+    def _build_layers(self, parent):
+        sec = W.Section(parent, "Layers",
+                        "Show / colour on the canvas · GDS layer on export")
+        sec.pack(fill="x", pady=(T.PAD_L, 0))
+        self._layer_vis = {}
+        self._layer_gds = {}
+        self._layer_swatch = {}
+        for lay in self._layers:
+            row = ttk.Frame(sec.body, style="Card.TFrame")
+            row.pack(fill="x", pady=1)
+            vis = tk.BooleanVar(value=lay["visible"])
+            self._layer_vis[lay["key"]] = vis
+            ttk.Checkbutton(row, variable=vis, style="TCheckbutton",
+                            command=lambda k=lay["key"]: self._toggle_layer(k)
+                            ).pack(side="left")
+            sw = tk.Label(row, text="   ", bg=lay["color"], bd=1,
+                          relief="solid", cursor="hand2")
+            sw.pack(side="left", padx=(0, T.PAD_S))
+            sw.bind("<Button-1>", lambda e, k=lay["key"]: self._pick_colour(k))
+            self._layer_swatch[lay["key"]] = sw
+            ttk.Label(row, text=lay["name"], style="Secondary.TLabel"
+                      ).pack(side="left")
+            if lay["gds"] is None:      # view-only reference, never exported
+                ttk.Label(row, text="view only", style="Muted.TLabel"
+                          ).pack(side="right")
+                continue
+            gv = tk.StringVar(value=str(lay["gds_num"]))
+            self._layer_gds[lay["key"]] = gv
+            ttk.Entry(row, textvariable=gv, width=4, style="Mono.TEntry",
+                      font=T.font("mono", T.FS_SM)).pack(side="right")
+            ttk.Label(row, text="GDS", style="Muted.TLabel"
+                      ).pack(side="right", padx=(0, T.PAD_S))
+        ttk.Label(sec.body,
+                  text="Hiding a layer only hides it — export always writes "
+                       "every layer that has a GDS number.",
+                  style="Muted.TLabel", wraplength=210, justify="left"
+                  ).pack(anchor="w", pady=(T.PAD_S, 0))
+        ttk.Button(sec.body, text="Export GDS…", style="Ghost.TButton",
+                   command=self._export_gds).pack(anchor="w", pady=(T.PAD_S, 0))
+
+    def _restore_layers(self, saved):
+        """Re-apply a project's layer colours / visibility / GDS numbers.
+
+        Matched by key and merged onto the defaults, so a project written by an
+        older build (or one missing a layer) still opens — the unknown or
+        absent layers just keep their defaults."""
+        by_key = {d.get("key"): d for d in saved if isinstance(d, dict)}
+        for lay in self._layers:
+            d = by_key.get(lay["key"])
+            if not d:
+                continue
+            if d.get("color"):
+                lay["color"] = d["color"]
+                sw = self._layer_swatch.get(lay["key"])
+                if sw is not None:
+                    sw.configure(bg=lay["color"])
+            if "visible" in d:
+                lay["visible"] = bool(d["visible"])
+                var = self._layer_vis.get(lay["key"])
+                if var is not None:
+                    var.set(lay["visible"])
+            if d.get("gds_num") is not None and lay["gds"] is not None:
+                lay["gds_num"] = int(d["gds_num"])
+                var = self._layer_gds.get(lay["key"])
+                if var is not None:
+                    var.set(str(lay["gds_num"]))
+
+    def _toggle_layer(self, key):
+        lay = self._layer(key)
+        lay["visible"] = bool(self._layer_vis[key].get())
+        self._repaint()
+
+    def _pick_colour(self, key):
+        from tkinter import colorchooser
+        lay = self._layer(key)
+        rgb, hexa = colorchooser.askcolor(color=lay["color"],
+                                          parent=self.app.root,
+                                          title=f"{lay['name']} colour")
+        if not hexa:
+            return
+        lay["color"] = hexa
+        self._layer_swatch[key].configure(bg=hexa)
+        self._repaint()
+
+    def _layer_map(self):
+        """gdsexport LAYER_MAP with this session's layer-number assignments."""
+        gx = self._mods["gdsexport"]
+        lm = {k: dict(v) for k, v in gx.LAYER_MAP.items()}
+        for lay in self._layers:
+            if lay["gds"] is None:
+                continue
+            var = self._layer_gds.get(lay["key"])
+            if var is None:
+                continue
+            try:
+                n = int(float(var.get()))
+            except ValueError:
+                raise ValueError(f"{lay['name']}: GDS layer must be a number")
+            if not 0 <= n <= 255:
+                raise ValueError(f"{lay['name']}: GDS layer must be 0-255")
+            lay["gds_num"] = n
+            lm[lay["gds"]]["layer"] = n
+        return lm
+
+    def _export_gds(self):
+        """Write the placed devices to a layered GDS."""
+        if not self._devices:
+            self.bridge.log("Nothing to export — route a device first", "warn")
+            self._set_status("Nothing to export", T.AMBER)
+            return
+        try:
+            lm = self._layer_map()
+        except ValueError as e:
+            self._set_status(str(e), T.RED)
+            self.bridge.log(f"Export GDS: {e}", "warn")
+            return
+        ppu = self._ppu()
+        if not ppu or ppu <= 0:
+            self._set_status("Set a valid µm/px scale first", T.AMBER)
+            return
+        init = os.path.splitext(self._proj_path or self._img_path
+                                or "devices")[0] + ".gds"
+        path = filedialog.asksaveasfilename(
+            title="Export GDS", defaultextension=".gds",
+            initialfile=os.path.basename(init),
+            initialdir=os.path.dirname(init) or None,
+            filetypes=[("GDSII layout", "*.gds"), ("All", "*")])
+        if not path:
+            return
+        gx = self._mods["gdsexport"]
+        sets = [self._device_geom(d["res"]) for d in self._devices]
+        # Targets ride the reference 'material' layer only if that layer is on
+        # — it is a drawing aid, not metal, so it is opt-out.
+        tgt_layer = self._layer("target")
+        targets = [getattr(d["res"], "triangle", None) for d in self._devices] \
+            if tgt_layer["gds"] else []
+        targets = [t for t in targets if t is not None]
+        self._set_status("Writing GDS…", T.AMBER)
+
+        def build():
+            return gx.export_gds(path, sets, ppu, targets=targets,
+                                 layer_map=lm, cell_name="AUTODRAW")
+
+        self.bridge.run_compute(build, on_done=self._exported,
+                                on_error=self._export_failed)
+
+    def _exported(self, result):
+        path, counts = result
+        summary = ", ".join(f"{k} x{v}" for k, v in sorted(counts.items()))
+        self._set_status(f"Exported GDS — {summary}", T.GREEN)
+        self.bridge.log(f"Exported GDS ({summary}) -> {path}")
+
+    def _export_failed(self, msg):
+        self._set_status("GDS export failed", T.RED)
+        self.bridge.log(f"Export GDS failed: {msg}", "error")
+
     # --------------------------------------------------------- frame source
 
     def _grab_camera(self):
         if not self.bridge.connected:
             self.bridge.log("Connect first to grab a frame", "warn")
+            return
+        # A new frame clears every routed device, so ask here at the user's
+        # click rather than later inside the async callback.
+        if not self._confirm_discard_edits("Grabbing a new frame"):
             return
         self._set_status("Grabbing…", T.AMBER)
         self._grab_pos = None       # invalidate until the fresh read lands
@@ -587,6 +929,8 @@ class AutoDrawTab(Tab):
                                 on_error=lambda m: self._set_status(m, T.RED))
 
     def _open_image(self):
+        if not self._confirm_discard_edits("Opening another frame"):
+            return
         path = filedialog.askopenfilename(
             title="Open frame",
             filetypes=[("Images", "*.png *.bmp *.jpg *.tif"), ("All", "*")])
@@ -600,11 +944,13 @@ class AutoDrawTab(Tab):
             return np.asarray(Image.open(path).convert("L"))
 
         self.bridge.run_compute(
-            load, on_done=lambda img: self._set_image(img, from_file=True),
+            load, on_done=lambda img: self._set_image(img, from_file=True,
+                                                      path=path),
             on_error=lambda m: self._set_status(m, T.RED))
 
-    def _set_image(self, img, from_file: bool = False):
+    def _set_image(self, img, from_file: bool = False, path=None):
         self._img = img
+        self._img_path = path       # a camera grab has no path -> None
         self._pads = None
         self._result = None
         self._devices = []          # a new frame clears all routed devices
@@ -754,6 +1100,30 @@ class AutoDrawTab(Tab):
             self._route(ix, iy)
 
     def _on_wheel(self, event):
+        """Plain wheel / two-finger vertical scroll. Mouse mode -> zoom on the
+        cursor (classic). Touchpad mode -> pan vertically (laptop convention);
+        Ctrl+scroll (pinch) still zooms, Shift+scroll pans horizontally."""
+        if self._touchpad:
+            self._wheel_pan(0.0, -0.18 if event.delta > 0 else 0.18)
+        else:
+            self._wheel_zoom(event)
+
+    def _on_wheel_hpan(self, event):
+        self._wheel_pan(-0.18 if event.delta > 0 else 0.18, 0.0)
+
+    def _wheel_pan(self, dxf, dyf):
+        if self._img is None:
+            return
+        self._pan_key(dxf, dyf)
+
+    def _toggle_touchpad(self):
+        self._touchpad = bool(self._touch_var.get())
+        self._set_status(
+            "Touchpad: two-finger scroll pans · Shift=horizontal · Ctrl=zoom"
+            if self._touchpad else "Mouse: wheel zooms on the cursor",
+            T.INK_SECONDARY)
+
+    def _wheel_zoom(self, event):
         if self._img is None:
             return
         factor = 0.8 if event.delta > 0 else 1.25   # in / out, anchored on cursor
@@ -840,37 +1210,157 @@ class AutoDrawTab(Tab):
                 getattr(self, attr).set(f"{v:g}" if isinstance(v, float)
                                         else str(v))
 
+    def _load_pattern_prefs(self):
+        """Load the effective params for the CURRENT pattern into the fields."""
+        self._prefs_to_fields(prefs.effective_params(self._pattern_code()))
+
     def _save_my_defaults(self):
+        """Save the current fields as THIS user's defaults for THIS pattern.
+        No password — the user file is theirs."""
         try:
-            prefs.save_user_params(self._fields_to_prefs())
-            self._set_status("Saved as your defaults", T.GREEN)
+            pat = self._pattern_code()
+            f = prefs.save_user_params(self._fields_to_prefs(), pattern=pat)
+            self._set_status(f"Saved as your '{pat}' defaults", T.GREEN)
+            self.bridge.log(f"Saved your {pat} defaults -> {f}")
         except Exception as e:
             self.bridge.log(f"Could not save prefs: {e}", "warn")
 
     def _apply_learned(self):
+        pat = self._pattern_code()
         sug = {}
         try:
-            sug = prefs.suggest_from_feedback()
+            sug = prefs.suggest_from_feedback(pat)
         except Exception:
             pass
         if not sug:
-            self._set_status("Not enough feedback yet to learn defaults", T.AMBER)
+            self._set_status(f"Not enough '{pat}' feedback yet to learn "
+                             "defaults", T.AMBER)
             return
         self._prefs_to_fields(sug)
-        self._set_status("Applied learned defaults (from your kept devices)",
-                         T.GREEN)
+        self._set_status(f"Applied learned '{pat}' defaults (median of your "
+                         "kept devices)", T.GREEN)
 
     def _record_feedback(self, kind):
+        """Log one feedback event with CONTEXT (what makes the choice
+        conditional), so a later training step can learn per-context."""
         try:
+            ctx = {"method": self._method.get()}
+            res = self._result
+            tri = getattr(res, "triangle", None) if res is not None else None
+            if tri is not None:
+                np = self._mods["np"]
+                v = np.asarray(tri, float)
+                ctx["flake_side_px"] = round(float(np.mean(
+                    [np.hypot(*(v[i] - v[(i + 1) % 3])) for i in range(3)])), 1)
+            ctx["ppu"] = round(self._ppu(), 4)
             prefs.record_feedback(kind, self._pattern_code(),
-                                  self._fields_to_prefs())
+                                  self._fields_to_prefs(), context=ctx)
         except Exception:
             pass
+
+    def _settings_dialog(self):
+        """The set-and-forget generator params, off the main panel.
+
+        Entries bind to the hidden LabeledFields' own StringVars, so edits are
+        live — there is nothing to apply, and every existing reader (routing,
+        prefs, save) sees them immediately. Only the rows that apply to the
+        current pattern are shown, matching the panel's own visibility rule."""
+        pat = self._pattern_code()
+        dlg = tk.Toplevel(self.app.root)
+        dlg.title("AutoDraw settings")
+        dlg.configure(bg=T.CARD)
+        dlg.transient(self.app.root)
+        W.set_window_icon(dlg)
+        ttk.Label(dlg, text=f"Generator settings for '{pat}'. Changes apply "
+                            "immediately; 'Save my defaults' on the panel keeps "
+                            "them for next time.",
+                  style="Secondary.TLabel", wraplength=380, justify="left"
+                  ).pack(anchor="w", padx=T.PAD_L, pady=(T.PAD_L, T.PAD))
+        rows = [r for r in self._settings_rows if pat in r[1]]
+        if not rows:
+            ttk.Label(dlg, text="This pattern has no extra settings.",
+                      style="Muted.TLabel").pack(anchor="w", padx=T.PAD_L)
+        for field, _pats, label, unit in rows:
+            row = ttk.Frame(dlg, style="Card.TFrame")
+            row.pack(fill="x", padx=T.PAD_L, pady=T.PAD_S)
+            row.columnconfigure(0, minsize=130)
+            ttk.Label(row, text=label, style="Secondary.TLabel"
+                      ).grid(row=0, column=0, sticky="w")
+            ttk.Entry(row, textvariable=field.var, width=8,
+                      style="Mono.TEntry", font=T.font("mono", T.FS_MD)
+                      ).grid(row=0, column=1, sticky="w", padx=(0, T.PAD_S))
+            if unit:
+                ttk.Label(row, text=unit, style="Muted.TLabel"
+                          ).grid(row=0, column=2, sticky="w")
+        brow = ttk.Frame(dlg, style="Card.TFrame")
+        brow.pack(anchor="e", padx=T.PAD_L, pady=T.PAD_L)
+        ttk.Button(brow, text="Reset to saved", style="Ghost.TButton",
+                   command=self._reset_settings).pack(side="left")
+        ttk.Button(brow, text="Done", style="Accent.TButton",
+                   command=dlg.destroy).pack(side="left", padx=(T.PAD, 0))
+        self._settings_win = dlg
+        return dlg
+
+    def _reset_settings(self):
+        """Put every field back to this pattern's saved defaults."""
+        try:
+            self._load_pattern_prefs()
+            self._set_status(f"Settings reset to your saved "
+                             f"'{self._pattern_code()}' defaults", T.GREEN)
+        except Exception as e:
+            self.bridge.log(f"Could not reload prefs: {e}", "warn")
+
+    def _admin_dialog(self):
+        """GUI unlock: type the admin passphrase to write the SHARED admin
+        defaults (for the current pattern) from the current fields. Needs BOTH
+        the passphrase and OS write permission on the shared admin dir."""
+        pat = self._pattern_code()
+        dlg = tk.Toplevel(self.app.root)
+        dlg.title("Admin defaults")
+        dlg.configure(bg=T.CARD)
+        dlg.transient(self.app.root)
+        dlg.grab_set()
+        locked = prefs.admin_is_locked()
+        msg = (f"Enter the admin passphrase to write the SHARED defaults for "
+               f"'{pat}'." if locked else
+               f"No admin passphrase is set yet — the phrase you enter now "
+               f"becomes it (pattern '{pat}').")
+        ttk.Label(dlg, text=msg, style="Secondary.TLabel", wraplength=400,
+                  justify="left").pack(anchor="w", padx=T.PAD_L,
+                                       pady=(T.PAD_L, T.PAD_S))
+        ttk.Label(dlg, text=str(prefs.admin_path()), style="Muted.TLabel",
+                  wraplength=400, justify="left").pack(anchor="w", padx=T.PAD_L)
+        pw = tk.StringVar()
+        ent = ttk.Entry(dlg, textvariable=pw, show="*", width=34)
+        ent.pack(anchor="w", padx=T.PAD_L, pady=T.PAD)
+        ent.focus_set()
+        note = ttk.Label(dlg, text="", style="Muted.TLabel", wraplength=400,
+                         justify="left")
+        note.pack(anchor="w", padx=T.PAD_L)
+
+        def _apply(_ev=None):
+            ok, m = prefs.set_admin_defaults(self._fields_to_prefs(), pw.get(),
+                                             pattern=pat)
+            note.configure(text=m, foreground=T.GREEN if ok else T.RED)
+            if ok:
+                self.bridge.log(m)
+                dlg.after(1200, dlg.destroy)
+
+        row = ttk.Frame(dlg, style="Card.TFrame")
+        row.pack(anchor="e", padx=T.PAD_L, pady=T.PAD_L)
+        ttk.Button(row, text="Write admin defaults", style="Accent.TButton",
+                   command=_apply).pack(side="left")
+        ttk.Button(row, text="Cancel", style="Ghost.TButton",
+                   command=dlg.destroy).pack(side="left", padx=(T.PAD, 0))
+        ent.bind("<Return>", _apply)
 
     def _route(self, ix, iy):
         # Click inside an already-routed flake -> remove that device (toggle off).
         for i, dev in enumerate(self._devices):
             if _pt_in_tri((ix, iy), getattr(dev["res"], "triangle", None)):
+                if not self._confirm_discard_edits("Removing this device",
+                                                   [dev]):
+                    return
                 del self._devices[i]
                 self._result = self._devices[-1]["res"] if self._devices else None
                 self._design_polys_px = self._all_design_polys()
@@ -890,7 +1380,6 @@ class AutoDrawTab(Tab):
         self._do_route(self._last_click[0], self._last_click[1], force=True)
 
     def _do_route(self, ix, iy, force=False):
-        self._route_forced = force
         self._set_status("Forcing…" if force else "Routing…", T.AMBER)
         pipeline = self._mods["pipeline"]
         img = self._img
@@ -906,14 +1395,20 @@ class AutoDrawTab(Tab):
             method = "v2"
         pattern = self._pattern_code()
         cached_pads = self._pads
+        # Snapshot how this route was asked for; _on_routed stores it on the
+        # device so save/load and the feedback log see the settings that
+        # actually produced it.
+        self._route_meta = {"eparams": self._fields_to_prefs(),
+                            "epattern": pattern, "forced": bool(force)}
         # Cross-set avoidance: other devices' metal are obstacles; their used pad
         # centres forbid a 2nd shared pad (an accidental parallel connection).
         obstacles, device_pads = self._cross_set()
 
         if pattern == "3term":
             wire_px, gap_px = P["wire_px"], P["gap_px"]
-            # the legacy 3-term-T detector only does v1/v2 — map opencv -> v2
-            m3 = "v2" if method == "opencv" else method
+            # the legacy 3-term-T detector only does v1/v2 — map the mask
+            # segmenters onto v2
+            m3 = method if method in ("v1", "v2") else "v2"
 
             def compute():
                 return pipeline.autodraw_electrodes(
@@ -941,6 +1436,287 @@ class AutoDrawTab(Tab):
         for dev in self._devices:
             polys += [p for p in dev["res"].polys if p is not None and len(p) >= 3]
         return polys
+
+    # ------------------------------------------ derived geometry (rebuildable)
+
+    def _pad_rect_poly(self, rect):
+        np = self._mods["np"]
+        x, y, w, h = [float(t) for t in rect]
+        return np.array([[x, y], [x + w, y], [x + w, y + h], [x, y + h]], float)
+
+    def _rebuild_polys(self, res):
+        """Recompute ``res.polys`` (what gets exposed) from the ribbons.
+
+        Kept as a derived view so a structural edit — insert/remove a vertex,
+        delete a line — is a single source-of-truth change. Vertex DRAGS mutate
+        the arrays in place and need no rebuild; anything that replaces or
+        empties an array does.
+
+        No-op for the legacy 3-term ``AutodrawResult``, whose ``polys`` is a
+        read-only property over base/pad polys and which has no ribbons."""
+        if getattr(res, "contacts", None) is None or \
+                getattr(res, "leads", None) is None:
+            return list(res.polys)
+        polys = [p for p in (list(res.contacts) + list(res.leads))
+                 if p is not None and len(p) >= 3]
+        polys += [self._pad_rect_poly(r)
+                  for r in (getattr(res, "padrects", None) or [])]
+        res.polys = polys
+        return polys
+
+    def _rebuild_obst(self, dev):
+        """Refresh a device's obstacle set (its metal, as other devices see it)
+        after its geometry changed, so later routes still avoid the real shape."""
+        np = self._mods["np"]
+        res = dev["res"]
+        if getattr(res, "contacts", None) is not None and \
+                (res.contacts or res.leads or getattr(res, "detected", None)):
+            dev["obst"] = [np.asarray(p, float) for p in
+                           (list(res.contacts) + list(res.leads))
+                           if p is not None and len(p) >= 3]
+        else:                               # 3-term T (AutodrawResult)
+            dev["obst"] = [np.asarray(p, float) for p in res.polys
+                           if p is not None and len(p) >= 3]
+
+    def _refresh_device(self, dev):
+        """One device's geometry changed: rebuild what is derived from it, mark
+        it hand-edited, and redraw."""
+        self._rebuild_polys(dev["res"])
+        self._rebuild_obst(dev)
+        dev["edited"] = True
+        self._design_polys_px = self._all_design_polys()
+        self._repaint()
+
+    # ------------------------------------------- protecting hand-edited routes
+
+    def _edited_devices(self):
+        return [d for d in self._devices if d.get("edited")]
+
+    def _confirm_discard_edits(self, action: str, devs=None) -> bool:
+        """Ask before an action throws away manual route edits.
+
+        A hand-corrected route is operator work the generator cannot reproduce —
+        re-running it yields the machine's answer again, not the correction. So
+        anything that would overwrite or drop an edited device asks first;
+        untouched devices are regenerated silently as before."""
+        devs = self._edited_devices() if devs is None else \
+            [d for d in devs if d.get("edited")]
+        if not devs:
+            return True
+        n = len(devs)
+        return W.confirm(
+            self.app.root, "Discard manual edits?",
+            f"{action} discards hand-edited routes on "
+            f"{n} device{'s' if n > 1 else ''}. The generator cannot reproduce "
+            f"those corrections — they are gone for good.",
+            detail_lines=[f"{n} edited device{'s' if n > 1 else ''} affected",
+                          "Save the project first to keep them"],
+            ok_text="Discard edits", danger=True)
+
+    # ------------------------------------------------------- save / load project
+
+    def _device_geom(self, res):
+        """The savable geometry of one device (everything the overlays and the
+        GDS need to be rebuilt without re-routing)."""
+        return {
+            "contacts": list(getattr(res, "contacts", None) or []),
+            "leads": list(getattr(res, "leads", None) or []),
+            "channel": list(getattr(res, "channel", None) or []),
+            "etch": list(getattr(res, "etch", None) or []),
+            "pads": list(getattr(res, "padrects", None) or []),
+            "detected": list(getattr(res, "detected", None) or []),
+        }
+
+    def _save_project(self):
+        """Write the whole session to a ``.adproj`` so it can be reopened later
+        with every hand edit intact."""
+        if not self._devices:
+            self.bridge.log("Nothing to save — route a device first", "warn")
+            self._set_status("Nothing to save", T.AMBER)
+            return
+        project = self._mods["project"]
+        init = self._proj_path or project.default_path(self._img_path)
+        path = filedialog.asksaveasfilename(
+            title="Save AutoDraw project", defaultextension=".adproj",
+            initialfile=os.path.basename(init),
+            initialdir=os.path.dirname(init) or None,
+            filetypes=[("AutoDraw project", "*.adproj"), ("All", "*")])
+        if not path:
+            return
+        devices = [{"id": i + 1,
+                    "triangle": getattr(d["res"], "triangle", None),
+                    "outline": getattr(d["res"], "outline", None),
+                    "geom": self._device_geom(d["res"]),
+                    "eparams": d.get("eparams"), "epattern": d.get("epattern"),
+                    "forced": d.get("forced"), "edited": d.get("edited")}
+                   for i, d in enumerate(self._devices)]
+        # The image-wide detected pads are a property of the FRAME, not of any
+        # one device — store them once and hand the same list back to every
+        # device on load.
+        pads_px = [[float(v) for v in p.bbox] for p in (self._pads or [])]
+        # Read every Tk var HERE, on the Tk thread: the closure below runs on a
+        # compute thread, where touching a widget/var is undefined behaviour.
+        img = self._img
+        img_path = self._img_path
+        upp = self._upp.get_float(self._um_per_px)
+        pattern = self._pattern_code()
+        params = self._fields_to_prefs()
+        method = self._method.get()
+        try:
+            self._layer_map()           # commits the GDS entries into _layers
+        except ValueError as e:
+            self._set_status(str(e), T.RED)
+            self.bridge.log(f"Save project: {e}", "warn")
+            return
+        layers = [{k: lay[k] for k in ("key", "color", "visible", "gds_num")}
+                  for lay in self._layers]
+        self._set_status("Saving project…", T.AMBER)
+
+        def build():
+            # Fiducial fit is the expensive part (a matched filter over the
+            # whole frame), so it runs here on the compute thread — and a frame
+            # with no crosses simply yields no site ids.
+            grid = project.fit_chip_grid(img)
+            proj = project.build(image=img_path, scale=upp, params=params,
+                                 pattern=pattern, devices=devices, grid=grid,
+                                 extra={"pads_px": pads_px, "method": method,
+                                        "layers": layers})
+            project.save(path, proj)
+            sited = sum(1 for d in proj["devices"] if d.get("site"))
+            return path, len(proj["devices"]), sited
+
+        self.bridge.run_compute(build, on_done=self._saved,
+                                on_error=self._save_failed)
+
+    def _saved(self, result):
+        path, n, sited = result
+        self._proj_path = path
+        note = (f"{sited}/{n} chip-sited" if sited else
+                "no chip fiducials found — devices saved without a site id")
+        self._set_status(f"Saved {n} device(s) — {note}",
+                         T.GREEN if sited else T.AMBER)
+        self.bridge.log(f"Saved project ({n} device(s), {note}) -> {path}")
+
+    def _save_failed(self, msg):
+        self._set_status("Save failed", T.RED)
+        self.bridge.log(f"Save project failed: {msg}", "error")
+
+    def _load_project(self):
+        """Reopen a ``.adproj``: restore the image, scale, params and pattern,
+        then REDRAW each device's saved geometry.
+
+        It deliberately does not re-route. Re-routing would regenerate the
+        machine's answer and throw away every manual vertex edit — redrawing the
+        stored geometry is the only thing that carries hand corrections across
+        sessions."""
+        if not self._confirm_discard_edits("Load a project"):
+            return
+        project = self._mods["project"]
+        path = filedialog.askopenfilename(
+            title="Open AutoDraw project",
+            filetypes=[("AutoDraw project", "*.adproj"), ("All", "*")])
+        if not path:
+            return
+        try:
+            proj = project.load(path)
+        except (OSError, ValueError) as e:
+            self._set_status("Not a project file", T.RED)
+            self.bridge.log(f"Load project failed: {e}", "error")
+            return
+        img_path = proj.get("image")
+        if img_path and os.path.exists(img_path):
+            np = self._mods["np"]
+            Image = self._mods["Image"]
+
+            def load():
+                return np.asarray(Image.open(img_path).convert("L"))
+
+            self.bridge.run_compute(
+                load,
+                on_done=lambda im: self._project_image_ready(proj, path, im,
+                                                             img_path),
+                on_error=lambda m: self._load_failed(m))
+            return
+        if self._img is None:
+            self._set_status("Project image missing — open a frame first", T.RED)
+            self.bridge.log(
+                f"Project image not found ({img_path or 'none recorded'}) and no "
+                "frame is open — open the frame, then load the project again",
+                "error")
+            return
+        self.bridge.log(
+            f"Project image not found ({img_path or 'none recorded'}) — "
+            "restoring the geometry onto the current frame", "warn")
+        self._restore_project(proj, path)
+
+    def _project_image_ready(self, proj, path, img, img_path):
+        self._set_image(img, from_file=True, path=img_path)
+        self._grab_pos = None       # a reloaded file has no known stage position
+        self._restore_project(proj, path)
+
+    def _load_failed(self, msg):
+        self._set_status("Load failed", T.RED)
+        self.bridge.log(f"Load project failed: {msg}", "error")
+
+    def _restore_project(self, proj, path):
+        """Rebuild the device set from a loaded project — redraw, never re-route."""
+        project = self._mods["project"]
+        np = self._mods["np"]
+        self._devices = []
+        self._result = None
+        self._proj_path = path
+        if proj.get("scale"):
+            self._um_per_px = float(proj["scale"])
+            self._upp.set(f"{float(proj['scale']):g}")
+            self._upp_prov.configure(text="from project", foreground=T.GREEN)
+        if proj.get("params"):
+            self._prefs_to_fields(proj["params"])
+        pat = proj.get("pattern")
+        if pat:
+            for lbl, code in self._PATTERNS:
+                if code == pat:
+                    self._pattern_label.set(lbl)
+                    break
+            self._apply_pattern_visibility()
+        if proj.get("method"):
+            self._method.set(proj["method"])
+        self._restore_layers(proj.get("layers") or [])
+        # one shared pad list for the frame, exactly as the save side stored it
+        pads = [SimpleNamespace(bbox=tuple(float(v) for v in b))
+                for b in (proj.get("pads_px") or [])]
+        self._pads = pads or None
+        for d in proj.get("devices", []):
+            g = project.geom_to_numpy(d.get("geom") or {})
+            tri = d.get("triangle")
+            outline = d.get("outline")
+            res = SimpleNamespace(
+                ok=True, pads=pads,
+                triangle=(np.asarray(tri, float) if tri else None),
+                outline=(np.asarray(outline, float) if outline else None),
+                polys=[], channel=g["channel"], etch=g["etch"],
+                contacts=g["contacts"], leads=g["leads"],
+                padrects=g["pads"], detected=g["detected"], msg="")
+            self._rebuild_polys(res)
+            dev = {"res": res, "obst": [], "edited": bool(d.get("elec_edited")),
+                   "padc": [(float(x) + float(w) / 2.0, float(y) + float(h) / 2.0)
+                            for (x, y, w, h) in (g["detected"] or [])],
+                   "eparams": d.get("eparams"), "epattern": d.get("epattern"),
+                   "forced": bool(d.get("elec_forced")),
+                   "site": d.get("site")}
+            self._rebuild_obst(dev)
+            self._devices.append(dev)
+            self._result = res
+        self._design_polys_px = self._all_design_polys()
+        self._repaint()
+        self._reset_runstrip()
+        n = len(self._devices)
+        edited = sum(1 for d in self._devices if d.get("edited"))
+        self._set_status(f"Loaded {n} device(s)" +
+                         (f" — {edited} hand-edited" if edited else ""), T.GREEN)
+        self.bridge.log(f"Loaded project ({n} device(s)) <- {path}")
+        self._run_note.configure(
+            text=f"{n} device(s) restored from the project. Load Design to "
+                 "expose them.", foreground=T.MUTED)
 
     # ----------------------------------------------- manual route vertex editing
 
@@ -1007,6 +1783,274 @@ class AutoDrawTab(Tab):
                                             outline="#FFFFFF", fill=self._GOLD,
                                             width=1, tags="ov")
 
+    # ------------------------------------- right-click structural route edits
+    #
+    # Ported from the auto_pattern bench, where a poly is addressed by
+    # ``(triangle id, elec_edit index)`` and redrawn through a matplotlib
+    # artist. Here a poly is ``(device, category, index)`` and the canvas is
+    # simply repainted; the geometry maths is identical. Categories are the
+    # generator's own geometry lists, so an edit lands on the same arrays the
+    # design and the GDS are built from.
+
+    _EDIT_CATS = ("leads", "contacts", "channel", "etch")
+
+    def _pick_r(self, screen_px: float = 10.0) -> float:
+        """A screen-pixel grab radius converted to image units at this zoom, so
+        picking feels the same however far in you are."""
+        return screen_px * (self._view[2] - self._view[0]) / self._canvas_size()[0]
+
+    def _elec_polys(self):
+        """Yield ``(dev, cat, idx, poly)`` for every editable poly. Yields the
+        STORED array (not a copy) — callers mutate it in place. Emptied slots
+        (a deleted line) and degenerate polys are skipped but keep their index."""
+        for dev in self._devices:
+            res = dev["res"]
+            for cat in self._EDIT_CATS:
+                for idx, poly in enumerate(getattr(res, cat, None) or []):
+                    if poly is not None and len(poly) >= 3:
+                        yield dev, cat, idx, poly
+
+    def _seq_of(self, dev, cat):
+        return getattr(dev["res"], cat, None)
+
+    def _elec_vertex_at(self, ix, iy):
+        """Nearest editable vertex to the click -> (dev, cat, idx, vi)."""
+        pick = self._pick_r()
+        best = None
+        bestd = pick
+        for dev, cat, idx, poly in self._elec_polys():
+            for vi in range(len(poly)):
+                d = math.hypot(float(poly[vi][0]) - ix, float(poly[vi][1]) - iy)
+                if d < bestd:
+                    bestd = d
+                    best = (dev, cat, idx, vi)
+        return best
+
+    def _elec_edge_at(self, ix, iy):
+        """Nearest polygon EDGE to the click -> (dev, cat, idx, seg_i, px, py),
+        the click projected onto edge ``seg_i -> seg_i+1`` (closed: last wraps
+        to first). That projected point is where a new vertex goes."""
+        pick = self._pick_r()
+        best = None
+        bestd = pick
+        for dev, cat, idx, poly in self._elec_polys():
+            n = len(poly)
+            for si in range(n):
+                ax, ay = float(poly[si][0]), float(poly[si][1])
+                bx, by = float(poly[(si + 1) % n][0]), float(poly[(si + 1) % n][1])
+                abx, aby = bx - ax, by - ay
+                L2 = abx * abx + aby * aby
+                if L2 < 1e-9:
+                    continue
+                t = max(0.0, min(1.0, ((ix - ax) * abx + (iy - ay) * aby) / L2))
+                px, py = ax + t * abx, ay + t * aby
+                d = math.hypot(ix - px, iy - py)
+                if d < bestd:
+                    bestd = d
+                    best = (dev, cat, idx, si, px, py)
+        return best
+
+    def _elec_poly_at(self, ix, iy):
+        """The editable poly UNDER the click -> (dev, cat, idx), choosing the
+        SMALLEST-area match so a thin lead wins over the big etch channel it
+        sits on."""
+        best = None
+        besta = None
+        for dev, cat, idx, poly in self._elec_polys():
+            if not _pt_in_poly((ix, iy), poly):
+                continue
+            a = _poly_area(poly)
+            if besta is None or a < besta:
+                besta = a
+                best = (dev, cat, idx)
+        return best
+
+    # -- centreline (cross-section) ops: a wire is an offset outline of 2N
+    # vertices, so vertex i and vertex 2N-1-i are the two sides of ONE
+    # cross-section. Only even-count ribbons qualify: once a bare vertex has
+    # been inserted the pairing is gone, and rebuilding through offset_polyline
+    # would silently drop that vertex.
+
+    @staticmethod
+    def _is_ribbon(poly) -> bool:
+        return poly is not None and len(poly) >= 4 and len(poly) % 2 == 0
+
+    def _elec_ribbons(self):
+        for dev, cat, idx, poly in self._elec_polys():
+            if cat in ("leads", "contacts") and self._is_ribbon(poly):
+                yield dev, cat, idx, poly
+
+    def _elec_recover_centre(self, poly):
+        """Offset-outline poly (2N verts) -> (centres Nx2, half-widths N)."""
+        np = self._mods["np"]
+        poly = np.asarray(poly, float)
+        m = len(poly)
+        n = m // 2
+        centres = np.array([0.5 * (poly[i] + poly[m - 1 - i]) for i in range(n)])
+        half = np.array([0.5 * float(np.hypot(*(poly[i] - poly[m - 1 - i])))
+                         for i in range(n)])
+        return centres, half
+
+    def _elec_center_at(self, ix, iy):
+        """Nearest wire CROSS-SECTION to the click -> (dev, cat, idx, pi)."""
+        pick = self._pick_r()
+        best = None
+        bestd = pick
+        for dev, cat, idx, poly in self._elec_ribbons():
+            m = len(poly)
+            for pi in range(m // 2):
+                cx = 0.5 * (float(poly[pi][0]) + float(poly[m - 1 - pi][0]))
+                cy = 0.5 * (float(poly[pi][1]) + float(poly[m - 1 - pi][1]))
+                d = math.hypot(cx - ix, cy - iy)
+                if d < bestd:
+                    bestd = d
+                    best = (dev, cat, idx, pi)
+        return best
+
+    def _elec_center_seg_at(self, ix, iy):
+        """Nearest CENTRELINE segment to the click -> (dev, cat, idx, pi, px,
+        py): the click projected between cross-sections ``pi`` and ``pi+1``."""
+        pick = self._pick_r()
+        best = None
+        bestd = pick
+        for dev, cat, idx, poly in self._elec_ribbons():
+            centres, _ = self._elec_recover_centre(poly)
+            for pi in range(len(centres) - 1):
+                ax, ay = float(centres[pi][0]), float(centres[pi][1])
+                bx, by = float(centres[pi + 1][0]), float(centres[pi + 1][1])
+                abx, aby = bx - ax, by - ay
+                L2 = abx * abx + aby * aby
+                if L2 < 1e-9:
+                    continue
+                t = max(0.0, min(1.0, ((ix - ax) * abx + (iy - ay) * aby) / L2))
+                px, py = ax + t * abx, ay + t * aby
+                d = math.hypot(ix - px, iy - py)
+                if d < bestd:
+                    bestd = d
+                    best = (dev, cat, idx, pi, px, py)
+        return best
+
+    # -------------------------------------------------------------- the edits
+
+    def _elec_insert_vertex(self, dev, cat, idx, seg_i, x, y):
+        np = self._mods["np"]
+        seq = self._seq_of(dev, cat)
+        seq[idx] = np.insert(np.asarray(seq[idx], float), seg_i + 1, [x, y],
+                             axis=0)
+        self._refresh_device(dev)
+        self._set_status(f"Added a vertex to a {cat[:-1]}", T.GREEN)
+
+    def _elec_remove_vertex(self, dev, cat, idx, vi):
+        np = self._mods["np"]
+        seq = self._seq_of(dev, cat)
+        arr = np.asarray(seq[idx], float)
+        if len(arr) <= 3:
+            self._set_status("Cannot remove: a poly needs >=3 vertices — use "
+                             "Delete this line", T.AMBER)
+            return
+        seq[idx] = np.delete(arr, vi, axis=0)
+        self._refresh_device(dev)
+        self._set_status(f"Removed a vertex from a {cat[:-1]}", T.GREEN)
+
+    def _elec_delete_poly(self, dev, cat, idx):
+        """Drop one poly (e.g. a stray etch shape). The slot is EMPTIED rather
+        than removed so the remaining indices stay valid; everything downstream
+        skips empty polys."""
+        np = self._mods["np"]
+        seq = self._seq_of(dev, cat)
+        seq[idx] = np.empty((0, 2), float)
+        self._refresh_device(dev)
+        self._set_status(f"Deleted a {cat[:-1]}", T.GREEN)
+
+    def _elec_insert_center(self, dev, cat, idx, pi, x, y):
+        """Add a cross-section at the click, re-offsetting the wire so it keeps
+        its (interpolated) width there."""
+        np = self._mods["np"]
+        off = self._mods["offset_polyline"]
+        seq = self._seq_of(dev, cat)
+        centres, half = self._elec_recover_centre(seq[idx])
+        a = centres[pi]
+        b = centres[pi + 1]
+        ab = b - a
+        L2 = float(ab @ ab)
+        t = max(0.0, min(1.0, float((np.array([x, y], float) - a) @ ab) / L2)) \
+            if L2 > 1e-9 else 0.5
+        centres = np.insert(centres, pi + 1, [x, y], axis=0)
+        half = np.insert(half, pi + 1, half[pi] + t * (half[pi + 1] - half[pi]))
+        newp = off(centres, half)
+        if newp is None:
+            self._set_status("Could not rebuild the wire there", T.AMBER)
+            return
+        seq[idx] = np.asarray(newp, float)
+        self._refresh_device(dev)
+        self._set_status(f"Added a cross-section to a {cat[:-1]}", T.GREEN)
+
+    def _elec_remove_center(self, dev, cat, idx, pi):
+        np = self._mods["np"]
+        off = self._mods["offset_polyline"]
+        seq = self._seq_of(dev, cat)
+        centres, half = self._elec_recover_centre(seq[idx])
+        if len(centres) <= 2:
+            self._set_status("Cannot remove: a wire needs >=2 cross-sections",
+                             T.AMBER)
+            return
+        centres = np.delete(centres, pi, axis=0)
+        half = np.delete(half, pi)
+        newp = off(centres, half)
+        if newp is None:
+            self._set_status("Could not rebuild the wire there", T.AMBER)
+            return
+        seq[idx] = np.asarray(newp, float)
+        self._refresh_device(dev)
+        self._set_status(f"Removed a cross-section from a {cat[:-1]}", T.GREEN)
+
+    # ---------------------------------------------------------- context menu
+
+    def _elec_context_actions(self, ix, iy):
+        """Right-click actions for whatever route is under (ix,iy) -> list of
+        (label, callable). Vertex and cross-section actions are offered
+        together — the bench split them across two modal edit modes, but the
+        menu already says which is which."""
+        acts = []
+        v = self._elec_vertex_at(ix, iy)
+        if v is not None:
+            acts.append(("Remove this vertex",
+                         lambda a=v: self._elec_remove_vertex(*a)))
+        e = self._elec_edge_at(ix, iy)
+        if e is not None:
+            acts.append(("Add vertex here",
+                         lambda a=e: self._elec_insert_vertex(*a)))
+        c = self._elec_center_at(ix, iy)
+        if c is not None:
+            acts.append(("Remove cross-section",
+                         lambda a=c: self._elec_remove_center(*a)))
+        s = self._elec_center_seg_at(ix, iy)
+        if s is not None:
+            acts.append(("Add cross-section here",
+                         lambda a=s: self._elec_insert_center(*a)))
+        p = self._elec_poly_at(ix, iy)
+        if p is not None:
+            acts.append(("Delete this line",
+                         lambda a=p: self._elec_delete_poly(*a)))
+        return acts
+
+    def _show_elec_menu(self, event):
+        """Pop the route context menu. No-op when the cursor is not on a route,
+        so right-click stays free elsewhere."""
+        if self._img is None or not self._devices:
+            return
+        ix, iy = self._canvas_to_img(event.x, event.y)
+        acts = self._elec_context_actions(ix, iy)
+        if not acts:
+            return
+        menu = tk.Menu(self.app.root, tearoff=0)
+        for label, fn in acts:
+            menu.add_command(label=label, command=fn)
+        try:
+            menu.tk_popup(int(event.x_root), int(event.y_root))
+        finally:
+            menu.grab_release()
+
     def _compute_rich(self, img, ix, iy, pattern, method, P,
                       obstacles=None, device_pads=None, force=False):
         """Route one of the rich generator patterns (fet2/fetn/fet3/hall/hallbar)
@@ -1023,17 +2067,28 @@ class AutoDrawTab(Tab):
         img_u8, img_d = io.read_gray(img)
         pads = self._mods["detect_contact_pads"](img_d, P["pad_thresh"])
         outline = None
+        label = None
+        conf = 0.0
         if method == "opencv":
             v, outline = self._dl_triangle(img_u8, ix, iy)   # grabCut mask -> triangle + outline
+        elif method == "smart":
+            v, outline, label, conf = self._smart_triangle(img_u8, ix, iy)
         elif method == "v2":
             v = self._mods["pick_triangle_by_click_v2"](img_d, (ix, iy))
         else:
             v = self._mods["pick_triangle"](img_d, (ix, iy))
+        if v is not None and outline is None:
+            # v1/v2 hand back a triangle only — trace the real boundary so the
+            # operator can see how well the routing proxy fits the material.
+            outline = self._trace_outline(img_u8, ix, iy, v)
         if v is None:
             return SimpleNamespace(
                 ok=False, pads=pads, triangle=None, outline=outline, polys=[], channel=[],
                 etch=[], contacts=[], leads=[], detected=[],
-                msg="No triangle found at that click — try again")
+                label=label, conf=conf,
+                msg=("Nothing selectable at that click — try again"
+                     if method == "smart" else
+                     "No triangle found at that click — try again"))
         d = gen.generate_electrode_polys(
             gen._ArraySource(img_u8), v, pattern=pattern, pads=pads,
             obstacles=obstacles, device_pads=device_pads, force=force,
@@ -1043,44 +2098,53 @@ class AutoDrawTab(Tab):
             rot_deg=P["rot_deg"], etch_bridges=P["etch_bridges"],
             avoid_particles=P["avoid_particles"], hall_pairs=P["hall_pairs"],
             channel_w=P["channel_w"], hall_spacing=P["hall_spacing"])
-        contacts = list(d.get("contacts") or [])
-        leads = list(d.get("leads") or [])
-        polys = [np.asarray(p, float) for p in (contacts + leads)
-                 if p is not None and len(p) >= 3]
-        for rect in (d.get("pads") or []):        # generated pads are [x,y,w,h]
-            x, y, w, h = [float(t) for t in rect]
-            polys.append(np.array([[x, y], [x + w, y],
-                                   [x + w, y + h], [x, y + h]], float))
-        ok = bool(leads)
-        msg = d.get("msg") or ("" if ok else f"{pattern}: could not route leads")
-        return SimpleNamespace(ok=ok, pads=pads, triangle=np.asarray(v, float),
-                               outline=outline, polys=polys,
-                               channel=list(d.get("channel") or []),
-                               etch=list(d.get("etch") or []), contacts=contacts,
-                               leads=leads, detected=list(d.get("detected") or []),
-                               msg=msg)
+        # Normalise every ribbon to a float64 array ONCE, here. Everything
+        # downstream (res.polys, obstacles) then references these same array
+        # objects, so an in-place vertex drag shows up in the design without a
+        # rebuild. Empty/short polys are kept in place rather than filtered:
+        # the right-click "Delete this line" empties a slot, and the geometry
+        # indices have to stay stable for that. `_rebuild_polys` skips them.
+        contacts = [np.asarray(p, float) for p in (d.get("contacts") or [])]
+        leads = [np.asarray(p, float) for p in (d.get("leads") or [])]
+        res = SimpleNamespace(
+            ok=bool(leads), pads=pads, triangle=np.asarray(v, float),
+            outline=outline, polys=[],
+            channel=[np.asarray(p, float) for p in (d.get("channel") or [])],
+            etch=[np.asarray(p, float) for p in (d.get("etch") or [])],
+            contacts=contacts, leads=leads,
+            # generated pad rects [x,y,w,h]: metal, but not editable ribbons
+            padrects=[tuple(float(t) for t in r) for r in (d.get("pads") or [])],
+            detected=list(d.get("detected") or []),
+            label=label, conf=conf,
+            msg=d.get("msg") or ("" if leads else
+                                 f"{pattern}: could not route leads"))
+        self._rebuild_polys(res)
+        return res
 
     def _on_routed(self, res):
         """A route finished: if it succeeded, ADD it to the device set (keeping
         all previous devices); redraw every device."""
-        np = self._mods["np"]
         self._result = res
         self._pads = res.pads          # cache pads for subsequent clicks
         if res.ok:
             if getattr(res, "contacts", None) is not None and \
                     (res.contacts or res.leads or getattr(res, "detected", None)):
-                obst = [np.asarray(p, float) for p in
-                        (list(res.contacts) + list(res.leads))
-                        if p is not None and len(p) >= 3]
                 padc = [(float(x) + float(w) / 2.0, float(y) + float(h) / 2.0)
                         for (x, y, w, h) in (res.detected or [])]
             else:                           # 3-term T (AutodrawResult)
-                obst = [np.asarray(p, float) for p in res.polys
-                        if p is not None and len(p) >= 3]
                 padc = []
-            self._devices.append({"res": res, "obst": obst, "padc": padc})
+            # Remember HOW this device was made, so a saved project can be
+            # reloaded (and a later outcome judged) with its real settings
+            # rather than whatever the panel happens to show at save time.
+            dev = {"res": res, "obst": [], "padc": padc, "edited": False,
+                   "eparams": dict(self._route_meta.get("eparams") or {}),
+                   "epattern": self._route_meta.get("epattern"),
+                   "forced": bool(self._route_meta.get("forced"))}
+            self._rebuild_obst(dev)
+            self._devices.append(dev)
             self._design_polys_px = self._all_design_polys()
-            self._record_feedback("force" if self._route_forced else "accept")
+            self._record_feedback(
+                "force" if self._route_meta.get("forced") else "accept")
             self._repaint()
             self._reset_runstrip()
             n = len(self._devices)
@@ -1089,6 +2153,14 @@ class AutoDrawTab(Tab):
             self._run_note.configure(
                 text=f"{n} device(s) placed. Click more flakes to add, click a "
                      "placed flake to remove, or Load Design.", foreground=T.MUTED)
+            # smart-select also says WHAT it thinks it grabbed — worth showing,
+            # since a "particle" or "pad" hit means the click missed the flake.
+            lbl = getattr(res, "label", None)
+            if lbl:
+                self._set_status(
+                    f"Routed {lbl} ({getattr(res, 'conf', 0.0):.0%}) — "
+                    f"{n} device(s)",
+                    T.GREEN if lbl in ("triangle", "flake_other") else T.AMBER)
         else:
             self._repaint()                # keep placed devices; just redraw
             self._set_status(res.msg or "No electrode set", T.AMBER)
@@ -1098,6 +2170,9 @@ class AutoDrawTab(Tab):
                 foreground=T.AMBER)
 
     def _draw_overlays(self, res):
+        """Draw one device, layer by layer. Everything on the canvas belongs to
+        a layer, so a hidden layer simply isn't drawn and a recoloured one takes
+        effect on the next repaint."""
         t = self._img_to_canvas
 
         def poly_pts(poly):
@@ -1107,38 +2182,49 @@ class AutoDrawTab(Tab):
                 pts += [cx, cy]
             return pts
 
-        # pads: dashed cyan rectangles
-        for pad in res.pads:
-            x, y, w, h = [float(v) for v in pad.bbox]
-            x0, y0 = t(x, y); x1, y1 = t(x + w, y + h)
-            self.canvas.create_rectangle(
-                x0, y0, x1, y1, outline=self._CYAN, dash=(4, 3),
-                width=1, tags="ov")
-        # triangle: magenta outline (the routing proxy)
-        if res.triangle is not None:
-            self.canvas.create_polygon(poly_pts(res.triangle),
-                                       outline=self._MAGENTA, fill="",
-                                       width=2, tags="ov")
-        # OUTLINE (#3): the real material boundary from the grabCut trace, in green -- shows the
-        # actual flake shape for irregular / polycrystal / broken flakes; electrodes still route to
-        # the magenta triangle proxy above. Only the opencv/grabCut method produces it.
-        _outline = getattr(res, "outline", None)
-        if _outline is not None and len(_outline) >= 3:
-            self.canvas.create_polygon(poly_pts(_outline), outline="#00ff9d",
-                                       fill="", width=2, tags="ov")
-        # Hall-bar etch-protect channel: white dashed outline
-        for poly in getattr(res, "channel", None) or []:
+        def draw_poly(poly, colour, *, fill=False, width=1, dash=None):
             if poly is None or len(poly) < 3:
+                return
+            self.canvas.create_polygon(
+                poly_pts(poly), outline=colour,
+                fill=(colour if fill else ""),
+                stipple=("gray50" if fill else ""), width=width,
+                dash=dash, tags="ov")
+
+        # The legacy 3-term AutodrawResult has no ribbon lists — all of its
+        # metal is in `polys`. Draw that under Leads so it is not invisible.
+        legacy = getattr(res, "contacts", None) is None
+
+        for lay in self._layers:
+            if not lay["visible"]:
                 continue
-            self.canvas.create_polygon(poly_pts(poly), outline="#FFFFFF",
-                                       fill="", width=1, dash=(2, 2), tags="ov")
-        # electrodes: gold, semi-transparent via stipple + solid outline
-        for poly in res.polys:
-            if poly is None or len(poly) < 3:
-                continue
-            self.canvas.create_polygon(poly_pts(poly), outline=self._GOLD,
-                                       fill=self._GOLD, stipple="gray50",
-                                       width=1, tags="ov")
+            col = lay["color"]
+            for cat in lay["cats"]:
+                if cat == "triangle":               # the routing proxy
+                    draw_poly(getattr(res, "triangle", None), col, width=2)
+                elif cat == "outline":              # the real material boundary
+                    draw_poly(getattr(res, "outline", None), col, width=2)
+                elif cat == "pads":                 # detected substrate pads
+                    for pad in (getattr(res, "pads", None) or []):
+                        x, y, w, h = [float(v) for v in pad.bbox]
+                        x0, y0 = t(x, y)
+                        x1, y1 = t(x + w, y + h)
+                        self.canvas.create_rectangle(
+                            x0, y0, x1, y1, outline=col, dash=(4, 3),
+                            width=1, tags="ov")
+                elif cat == "padrects":             # generated pad metal
+                    for rect in (getattr(res, "padrects", None) or []):
+                        draw_poly(self._pad_rect_poly(rect), col, fill=True)
+                elif cat == "channel":              # etch-protect keep region
+                    for poly in (getattr(res, "channel", None) or []):
+                        draw_poly(poly, col, width=1, dash=(2, 2))
+                else:                               # contacts / leads / etch
+                    seq = getattr(res, cat, None)
+                    if legacy and cat == "leads":
+                        seq = res.polys
+                    for poly in (seq or []):
+                        draw_poly(poly, col, fill=(cat != "etch"),
+                                  dash=((2, 2) if cat == "etch" else None))
 
     # --------------------------------------------------------- run strip
 
@@ -1149,6 +2235,8 @@ class AutoDrawTab(Tab):
             self._enable_step("load")
 
     def _clear_devices(self):
+        if not self._confirm_discard_edits("Clear all"):
+            return
         self._devices = []
         self._result = None
         self._design_polys_px = None
