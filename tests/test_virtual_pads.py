@@ -49,9 +49,23 @@ def _bboxes(d):
 # ------------------------------------------------------------- the fallback rule
 
 def test_off_by_default_a_padless_substrate_still_fails():
-    """Default behaviour is unchanged: no flags, no invented pads."""
+    """Default behaviour is unchanged: no flags, no invented pads.
+
+    Off-by-default is a ratified decision (2026-07-16), not an oversight, and the spec it
+    departs from reads the other way -- synthesis was written up as automatic whenever
+    detection finds nothing. Defaulting it ON would turn this honest refusal into a device
+    routed to pads that are not on the chip, on every existing caller. If this test is failing
+    because someone flipped the default, that trade needs re-deciding, not silencing.
+    """
     d = G.generate_electrode_polys(Src(), TRI, pattern="fet2", pads=[], **KW)
     assert not d["leads"] and NO_PADS in d["msg"]
+
+
+def test_the_shipped_defaults_are_the_ratified_ones():
+    import inspect
+    sig = inspect.signature(G.generate_electrode_polys)
+    assert sig.parameters["virtual_pads"].default is False
+    assert sig.parameters["force_virtual_pads"].default is False
 
 
 def test_fallback_synthesizes_pads_when_detection_finds_none():

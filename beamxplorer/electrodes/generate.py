@@ -1578,14 +1578,20 @@ def generate_electrode_polys(source, v, *, pattern="fet2", pad_thresh=0.85,
     everything else in that box (neighbouring flakes, debris, stray material) is etched.
     ``etch_keep_metal`` additionally keeps the metal as holes.
 
-    **Virtual pads** (task 4) for substrates with NO contact pads. ``virtual_pads=True``
-    synthesizes pads only as a FALLBACK, when detection finds none; ``force_virtual_pads=True``
-    always uses them, ignoring any real pads. One square pad per terminal, side
-    ``virtual_pad_px``, placed ``virtual_pad_dist_px`` out along that terminal's own lead
-    direction and spread so the leads still clear each other. Both default to ``None`` = scale
-    with the flake. Note the emitted pad is grown by ``overhang_px`` like a detected one, so
-    the drawn square is ``virtual_pad_px + 2*overhang_px``. Both flags default OFF, so a
-    caller that passes none of them behaves exactly as before.
+    **Virtual pads** for substrates with NO contact pads. ``virtual_pads=True`` synthesizes
+    pads only as a FALLBACK, when detection finds none; ``force_virtual_pads=True`` always
+    uses them, ignoring any real pads. One square pad per terminal, side ``virtual_pad_px``,
+    placed ``virtual_pad_dist_px`` out along that terminal's own lead direction and spread so
+    the leads still clear each other. Both sizes default to ``None`` = scale with the flake.
+    Note the emitted pad is grown by ``overhang_px`` like a detected one, so the drawn square
+    is ``virtual_pad_px + 2*overhang_px``.
+
+    Both flags default OFF **by decision, not oversight** (ratified 2026-07-16). Synthesis was
+    specified as automatic whenever detection finds nothing, and defaulting it ON is a one-word
+    change here -- but it would silently convert today's honest "no contact pads detected"
+    refusals into devices routed to pads that do not exist, moving autogen coverage on every
+    existing caller. Turning it on is the caller's choice to make, so the GUI exposes it. Leave
+    the default off unless that trade is re-decided.
     """
     v = np.asarray(v, float); cen = v.mean(0)
     side = float(np.mean([np.hypot(*(v[i] - v[(i + 1) % 3])) for i in range(3)]))
