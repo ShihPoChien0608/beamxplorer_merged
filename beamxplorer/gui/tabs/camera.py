@@ -89,6 +89,26 @@ class CameraTab(Tab):
                             command=self._apply_downsample).pack(
                                 side="left", padx=(T.PAD_S, 0))
 
+        # Stage navigation: WASD / arrow keys jog the stage by "Stage step".
+        nav = ttk.Frame(sec.body, style="Card.TFrame")
+        nav.pack(fill="x", pady=(T.PAD_S, 0))
+        self._step = W.LabeledField(nav, "Stage step", unit="µm", width=6,
+                                    initial="50")
+        self._step.pack(side="left")
+        ttk.Label(nav, text="WASD / arrow keys move the stage (click the view "
+                  "first)", style="Muted.TLabel").pack(side="left",
+                                                       padx=(T.PAD, 0))
+        c = self.canvas
+        c.configure(takefocus=True)
+        c.bind("<Enter>", lambda e: c.focus_set())
+        c.bind("<Button-1>", lambda e: c.focus_set())
+        for seq, (axis, sgn) in {"w": ("y", 1), "Up": ("y", 1),
+                                 "s": ("y", -1), "Down": ("y", -1),
+                                 "a": ("x", -1), "Left": ("x", -1),
+                                 "d": ("x", 1), "Right": ("x", 1)}.items():
+            key = f"<Key-{seq}>" if len(seq) == 1 else f"<{seq}>"
+            c.bind(key, lambda e, ax=axis, s=sgn: self._jog_stage(ax, s))
+
     def _build_capture(self, parent):
         sec = W.Section(parent, "Capture")
         sec.pack(fill="x")
@@ -194,6 +214,24 @@ class CameraTab(Tab):
         if self.bridge.connected and self._live:
             self._grab_once()
 
+    # ------------------------------------------------------- stage navigation
+
+    def _jog_stage(self, axis: str, sign: int):
+        """Move the stage one step on ``axis`` ('x'/'y'). Grabs a fresh frame
+        afterwards for immediate feedback. Direction convention: W/Up=+Y,
+        S/Down=-Y, D/Right=+X, A/Left=-X (flip a sign here if inverted on the
+        rig)."""
+        if not self.bridge.connected:
+            return
+        try:
+            step = float(self._step.get() or 50)
+        except ValueError:
+            step = 50.0
+        self.bridge.call("jog", axis, sign * step, log_call=False,
+                         on_result=lambda r: (self._grab_once()
+                                              if self._live else None),
+                         on_error=lambda m: self.bridge.log(m, "error"))
+
     # ------------------------------------------------------------ controls
 
     def _set_exposure(self, us: float):
@@ -240,11 +278,25 @@ class CameraTab(Tab):
                            color=T.GREEN if fps and fps > 0 else T.MUTED)
 
     def _on_connection(self, ev: dict):
-        if not ev.get("connected"):
+        if ev.get("connected"):
+            # Default ON: start live + auto-refresh so the view is live as soon
+            # as we connect (no need to click Start Live / Auto-refresh).
+            if not self._live:
+                self.bridge.call(
+                    "start_live", on_result=lambda r: self._autostart_live(),
+                    on_error=lambda m: self.bridge.log(m, "error"))
+        else:
             self._live = False
             self._poll_pending = False
             self._live_btn.configure(text="Start Live")
             self._poll_btn.configure(text="Auto-refresh")
+
+    def _autostart_live(self):
+        self._live = True
+        self._live_btn.configure(text="Stop Live")
+        self._poll_pending = True
+        self._poll_btn.configure(text="Stop refresh")
+        self._grab_once()
 
     # ---- screenshot affordance: start live + grab one frame for a shot ----
     def screenshot_prime(self):

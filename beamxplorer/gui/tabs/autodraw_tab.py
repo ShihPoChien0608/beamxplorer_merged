@@ -17,6 +17,7 @@ import tkinter as tk
 from tkinter import ttk, filedialog
 from types import SimpleNamespace
 
+from ... import prefs                    # per-user generator prefs + feedback log
 from .. import theme as T
 from .. import widgets as W
 from ._base import Tab
@@ -155,6 +156,9 @@ class AutoDrawTab(Tab):
         self._photo = None          # PhotoImage for display
         self._view = None           # [ix0, iy0, ix1, iy1] view rect in image px
         self._pan = None            # drag-pan record (see _on_press)
+        self._edit = False          # "Edit routes" mode: drag electrode vertices
+        self._edrag = None          # active vertex-drag {poly, ci, m}
+        self._route_forced = False  # was the in-flight route a Force route?
         self._pads = None
         self._last_click = None
         self._result = None         # the most-recently routed device (for status)
@@ -173,6 +177,13 @@ class AutoDrawTab(Tab):
         self._build_scan(left)
         self._build_params(right)
         self._build_runstrip(right)
+
+        # Seed the param fields from this operator's saved defaults
+        # (BUILTIN <- shared admin defaults <- this user's prefs).
+        try:
+            self._prefs_to_fields(prefs.effective_params())
+        except Exception:
+            pass
 
     def _build_canvas(self, parent):
         sec = W.Section(parent, "Workbench",
@@ -423,8 +434,22 @@ class AutoDrawTab(Tab):
         brow.pack(anchor="w", pady=(T.PAD, 0))
         ttk.Button(brow, text="Generate", style="Accent.TButton",
                    command=self._reroute).pack(side="left")
+        ttk.Button(brow, text="Force", style="Ghost.TButton",
+                   command=self._force_route).pack(side="left", padx=(T.PAD, 0))
         ttk.Button(brow, text="Clear all", style="Ghost.TButton",
                    command=self._clear_devices).pack(side="left", padx=(T.PAD, 0))
+        brow2 = ttk.Frame(body, style="Card.TFrame")
+        brow2.pack(anchor="w", pady=(T.PAD_S, 0))
+        self._edit_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(brow2, text="Edit routes (drag vertices)",
+                        variable=self._edit_var, style="TCheckbutton",
+                        command=self._toggle_edit).pack(side="left")
+        brow3 = ttk.Frame(body, style="Card.TFrame")
+        brow3.pack(anchor="w", pady=(T.PAD_S, 0))
+        ttk.Button(brow3, text="Save my defaults", style="Ghost.TButton",
+                   command=self._save_my_defaults).pack(side="left")
+        ttk.Button(brow3, text="Apply learned", style="Ghost.TButton",
+                   command=self._apply_learned).pack(side="left", padx=(T.PAD, 0))
 
         self._apply_pattern_visibility()
 
@@ -662,6 +687,8 @@ class AutoDrawTab(Tab):
         self._render_view()
         for dev in self._devices:
             self._draw_overlays(dev["res"])
+        if self._edit:                      # draggable route-vertex handles
+            self._draw_edit_handles()
 
     def _set_status(self, text: str, color=T.MUTED):
         self._status_chip.set(text=text, color=color)
@@ -672,6 +699,11 @@ class AutoDrawTab(Tab):
         if self._img is None:
             return
         self.canvas.focus_set()
+        if self._edit:              # edit mode: try to grab a route vertex first
+            hit = self._edit_hit(*self._canvas_to_img(event.x, event.y))
+            if hit is not None:
+                self._edrag = hit
+                return
         self._pan = {"px": event.x, "py": event.y, "view": list(self._view),
                      "moved": False, "mid": False}
 
@@ -683,6 +715,9 @@ class AutoDrawTab(Tab):
                      "moved": True, "mid": True}
 
     def _on_motion(self, event):
+        if self._edrag is not None:         # dragging a route vertex
+            self._edit_move(self._edrag, *self._canvas_to_img(event.x, event.y))
+            return
         pan = self._pan
         if not pan or self._img is None:
             return
@@ -698,9 +733,20 @@ class AutoDrawTab(Tab):
         self._repaint()
 
     def _on_release(self, event):
+        if self._edrag is not None:         # finished dragging a route vertex
+            dev = self._edrag.get("dev")
+            if dev is not None:
+                dev["edited"] = True
+            self._edrag = None
+            self._design_polys_px = self._all_design_polys()
+            self._record_feedback("adjust")
+            self._set_status("Route edited — drag more, or Load Design", T.GREEN)
+            return
         pan = self._pan
         self._pan = None
         if pan is None:
+            return
+        if self._edit:                      # in edit mode a plain click never routes
             return
         if not pan["moved"] and not pan["mid"]:     # a click, not a drag -> route
             ix, iy = self._canvas_to_img(event.x, event.y)
@@ -768,6 +814,59 @@ class AutoDrawTab(Tab):
             "hall_spacing": (hall_space_um * ppu if hall_space_um > 0 else None),
         }
 
+    # ------------------------------------------- per-user prefs / feedback loop
+
+    # generator param field <-> prefs key (the µm / counts we persist per user)
+    _PREF_FIELDS = [("wire_um", "_wire"), ("gap_um", "_gap"),
+                    ("overhang_um", "_overhang"), ("wide_mult", "_widen"),
+                    ("n_terminals", "_nterm"), ("hall_pairs", "_hallpairs"),
+                    ("chan_w_um", "_chanw"), ("hall_spacing_um", "_hallspace"),
+                    ("elec_rot_deg", "_rot"), ("pad_thresh", "_padthresh"),
+                    ("timeout_s", "_timeout")]
+
+    def _fields_to_prefs(self):
+        out = {}
+        for key, attr in self._PREF_FIELDS:
+            try:
+                out[key] = float(getattr(self, attr).get())
+            except Exception:
+                pass
+        return out
+
+    def _prefs_to_fields(self, params):
+        for key, attr in self._PREF_FIELDS:
+            if key in params and hasattr(self, attr):
+                v = params[key]
+                getattr(self, attr).set(f"{v:g}" if isinstance(v, float)
+                                        else str(v))
+
+    def _save_my_defaults(self):
+        try:
+            prefs.save_user_params(self._fields_to_prefs())
+            self._set_status("Saved as your defaults", T.GREEN)
+        except Exception as e:
+            self.bridge.log(f"Could not save prefs: {e}", "warn")
+
+    def _apply_learned(self):
+        sug = {}
+        try:
+            sug = prefs.suggest_from_feedback()
+        except Exception:
+            pass
+        if not sug:
+            self._set_status("Not enough feedback yet to learn defaults", T.AMBER)
+            return
+        self._prefs_to_fields(sug)
+        self._set_status("Applied learned defaults (from your kept devices)",
+                         T.GREEN)
+
+    def _record_feedback(self, kind):
+        try:
+            prefs.record_feedback(kind, self._pattern_code(),
+                                  self._fields_to_prefs())
+        except Exception:
+            pass
+
     def _route(self, ix, iy):
         # Click inside an already-routed flake -> remove that device (toggle off).
         for i, dev in enumerate(self._devices):
@@ -779,7 +878,20 @@ class AutoDrawTab(Tab):
                 self._set_status(
                     f"Removed device — {len(self._devices)} left", T.INK_SECONDARY)
                 return
-        self._set_status("Routing…", T.AMBER)
+        self._do_route(ix, iy, force=False)
+
+    def _force_route(self):
+        """Re-route the last click IGNORING restrictions (lead overlap / parallel
+        pad-share / not-enough-outward). The generator returns a set even if it
+        breaks a rule; the user then hand-corrects it by dragging vertices."""
+        if self._last_click is None:
+            self.bridge.log("Click a flake first", "warn")
+            return
+        self._do_route(self._last_click[0], self._last_click[1], force=True)
+
+    def _do_route(self, ix, iy, force=False):
+        self._route_forced = force
+        self._set_status("Forcing…" if force else "Routing…", T.AMBER)
         pipeline = self._mods["pipeline"]
         img = self._img
         P = self._read_params()
@@ -810,7 +922,7 @@ class AutoDrawTab(Tab):
         else:
             def compute():
                 return self._compute_rich(img, ix, iy, pattern, method, P,
-                                          obstacles, device_pads)
+                                          obstacles, device_pads, force)
 
         self.bridge.run_compute(compute, on_done=self._on_routed,
                                 on_error=lambda m: self._set_status(m, T.RED))
@@ -830,11 +942,78 @@ class AutoDrawTab(Tab):
             polys += [p for p in dev["res"].polys if p is not None and len(p) >= 3]
         return polys
 
+    # ----------------------------------------------- manual route vertex editing
+
+    def _toggle_edit(self):
+        self._edit = bool(self._edit_var.get())
+        self._edrag = None
+        self._repaint()
+        self._set_status(
+            "Edit routes: drag a lead/contact vertex to adjust" if self._edit
+            else "Edit off", T.INK_SECONDARY if self._edit else T.MUTED)
+
+    @staticmethod
+    def _edit_ribbons(res):
+        """Editable route ribbons of a device: leads + contacts (each an offset
+        outline with an even vertex count)."""
+        for cat in ("leads", "contacts"):
+            for poly in (getattr(res, cat, None) or []):
+                if poly is not None and len(poly) >= 4 and len(poly) % 2 == 0:
+                    yield poly
+
+    def _edit_hit(self, ix, iy):
+        """Nearest draggable route CENTRE point to (ix,iy) within ~14 screen px.
+        A route ribbon has 2N offset-outline vertices; centre-point ci is the
+        midpoint of vertex ci and vertex (m-1-ci)."""
+        np = self._mods["np"]
+        rad = 14.0 * (self._view[2] - self._view[0]) / self._canvas_size()[0]
+        best = None
+        bestd = rad
+        for dev in self._devices:
+            for poly in self._edit_ribbons(dev["res"]):
+                m = len(poly)
+                for ci in range(m // 2):
+                    cx = 0.5 * (poly[ci][0] + poly[m - 1 - ci][0])
+                    cy = 0.5 * (poly[ci][1] + poly[m - 1 - ci][1])
+                    dd = float(np.hypot(cx - ix, cy - iy))
+                    if dd < bestd:
+                        bestd = dd
+                        best = {"poly": poly, "ci": ci, "m": m, "dev": dev}
+        return best
+
+    def _edit_move(self, hit, ix, iy):
+        """Move a route centre-point to (ix,iy), shifting BOTH offset-outline
+        vertices by the same delta so the wire keeps its width. Mutates the poly
+        in place — the same array object lives in ``res.polys``, so the design
+        updates automatically."""
+        poly = hit["poly"]; ci = hit["ci"]; m = hit["m"]
+        cx = 0.5 * (poly[ci][0] + poly[m - 1 - ci][0])
+        cy = 0.5 * (poly[ci][1] + poly[m - 1 - ci][1])
+        dx = ix - cx; dy = iy - cy
+        poly[ci][0] += dx; poly[ci][1] += dy
+        poly[m - 1 - ci][0] += dx; poly[m - 1 - ci][1] += dy
+        self._repaint()
+
+    def _draw_edit_handles(self):
+        t = self._img_to_canvas
+        for dev in self._devices:
+            for poly in self._edit_ribbons(dev["res"]):
+                m = len(poly)
+                for ci in range(m // 2):
+                    cx = 0.5 * (poly[ci][0] + poly[m - 1 - ci][0])
+                    cy = 0.5 * (poly[ci][1] + poly[m - 1 - ci][1])
+                    px, py = t(cx, cy)
+                    self.canvas.create_oval(px - 3, py - 3, px + 3, py + 3,
+                                            outline="#FFFFFF", fill=self._GOLD,
+                                            width=1, tags="ov")
+
     def _compute_rich(self, img, ix, iy, pattern, method, P,
-                      obstacles=None, device_pads=None):
+                      obstacles=None, device_pads=None, force=False):
         """Route one of the rich generator patterns (fet2/fetn/fet3/hall/hallbar)
         at the click, avoiding ``obstacles`` (other devices' metal) and not
-        sharing >1 pad with any ``device_pads`` device. Returns an
+        sharing >1 pad with any ``device_pads`` device. ``force=True`` ignores
+        the routing restrictions (overlap / parallel-share / not-enough-outward)
+        and returns a best-effort set for manual correction. Returns an
         AutodrawResult-shaped namespace (adding ``channel``/``etch``/``contacts``/
         ``leads``/``detected``) so overlays, the run strip, and cross-set
         avoidance can consume it. Runs on a compute thread."""
@@ -857,7 +1036,7 @@ class AutoDrawTab(Tab):
                 msg="No triangle found at that click — try again")
         d = gen.generate_electrode_polys(
             gen._ArraySource(img_u8), v, pattern=pattern, pads=pads,
-            obstacles=obstacles, device_pads=device_pads,
+            obstacles=obstacles, device_pads=device_pads, force=force,
             pad_thresh=P["pad_thresh"], overhang_px=P["overhang_px"],
             wire_px=P["wire_px"], gap_px=P["gap_px"], wide_mult=P["wide_mult"],
             timeout_s=P["timeout_s"], n_terminals=P["n_terminals"],
@@ -901,6 +1080,7 @@ class AutoDrawTab(Tab):
                 padc = []
             self._devices.append({"res": res, "obst": obst, "padc": padc})
             self._design_polys_px = self._all_design_polys()
+            self._record_feedback("force" if self._route_forced else "accept")
             self._repaint()
             self._reset_runstrip()
             n = len(self._devices)
@@ -912,6 +1092,10 @@ class AutoDrawTab(Tab):
         else:
             self._repaint()                # keep placed devices; just redraw
             self._set_status(res.msg or "No electrode set", T.AMBER)
+            self._run_note.configure(
+                text=(res.msg or "Route failed") + "  —  press Force to ignore "
+                "restrictions, then Edit routes to drag vertices.",
+                foreground=T.AMBER)
 
     def _draw_overlays(self, res):
         t = self._img_to_canvas
