@@ -156,21 +156,63 @@ _LAYER_DEFS = [
     ("pad",      "Pads",          None,        "pad",      ("padrects",)),
     ("detected", "Detected pads", None,        None,       ("pads",)),
     ("etch",     "Etch",          "#d500f9",   "etch",     ("etch", "channel")),
+    ("exposure", "Exposure",      "#ff6d00",   "exposure", ("exposure",)),
 ]
 
 
+# Plain-metal patterns of the rich generator: they deposit metal without
+# reshaping the flake, and have no registry of their own.
+_METAL_PATTERNS = [
+    ("2-term FET", "fet2"),
+    ("N-term FET", "fetn"),
+    ("3-term FET", "fet3"),
+    ("Hall bar", "hall"),
+]
+# The classic 2-parallel + 1-perpendicular T, via pipeline.autodraw_electrodes
+# rather than the rich generator.
+_LEGACY_PATTERNS = [("3-term T (classic)", "3term")]
+
+# Etched shapes whose fitter takes the Channel-width field as its default
+# width / arm width (the generator's ctx["channel_w"]). The Hall bar sizes
+# itself from its aspect instead, and the Corbino from its radii.
+_CHANW_SHAPES = ("rect_bar", "cross", "ribbon")
+
+# shape_params key -> (field attr, patterns that use it, value is a LENGTH).
+# Lengths are entered in µm and converted to px; ratios and angles are not.
+# "cross" is included for "length" because its fitter reads
+# ``arm_len``, falling back to ``length``.
+_SHAPE_PARAMS = [
+    ("length", "_shape_len", ("rect_bar", "cross", "ribbon"), True),
+    ("aspect", "_shape_aspect", ("hallbar", "rect_bar", "ribbon"), False),
+    ("neck_w", "_neck_w", ("ribbon",), True),
+    ("neck_len", "_neck_len", ("ribbon",), True),
+    ("r_out", "_r_out", ("corbino",), True),
+    ("r_in", "_r_in", ("corbino",), True),
+    ("slot_deg", "_slot_deg", ("corbino",), False),
+]
+
+
+def _pattern_list(gen):
+    """(label, engine code) for the pattern selector.
+
+    The etched shapes are read from the generator's own ``ETCH_SHAPES`` registry
+    instead of a list copied here, so a shape added there appears in the GUI
+    without a matching edit in this file.
+
+    Their labels take a "+ etch" suffix because the registry calls the etched
+    Hall bar "Hall bar" — the exact name of the *unetched* metal ``hall``
+    pattern. Two identical dropdown entries would be ambiguous to the operator
+    and to ``_pattern_code``'s reverse lookup, and the suffix also keeps
+    "Hall bar + etch" reading as it always has.
+    """
+    out = list(_METAL_PATTERNS)
+    for code, spec in gen.ETCH_SHAPES.items():
+        label = str(spec.get("label") or code)
+        out.append((f"{label[:1].upper()}{label[1:]} + etch", code))
+    return out + _LEGACY_PATTERNS
+
+
 class AutoDrawTab(Tab):
-    # Electrode patterns offered in the workbench: label -> engine code. The
-    # first five are the rich generator (generate_electrode_polys); "3term" is
-    # the classic 2-parallel + 1-perpendicular T via pipeline.autodraw_electrodes.
-    _PATTERNS = [
-        ("2-term FET", "fet2"),
-        ("N-term FET", "fetn"),
-        ("3-term FET", "fet3"),
-        ("Hall bar", "hall"),
-        ("Hall bar + etch", "hallbar"),
-        ("3-term T (classic)", "3term"),
-    ]
 
     def __init__(self, master, app):
         super().__init__(master, app)
@@ -239,6 +281,13 @@ class AutoDrawTab(Tab):
         right = ttk.Frame(self, style="TFrame")
         right.pack(side="left", fill="y", padx=(T.PAD_L, 0))
 
+        # Patterns come from the generator's registry (see _pattern_list), and
+        # which of them the rich generator handles is the pipeline's own
+        # RICH_PATTERNS — the same set it routes by, so the panel can never
+        # disagree with the engine about what a pattern is.
+        self._patterns = _pattern_list(self._mods["gen"])
+        self._rich = tuple(self._mods["pipeline"].RICH_PATTERNS)
+        self._all = tuple(c for _l, c in self._patterns)
         self._layers = self._default_layers()
 
         self._build_canvas(left)
@@ -533,11 +582,6 @@ class AutoDrawTab(Tab):
         self._grab_btn.state(["!disabled"])
         self._open_btn.state(["!disabled"])
 
-    # Which patterns each parameter applies to (others are hidden). Codes:
-    # fet2 / fetn / fet3 / hall / hallbar / 3term.
-    _RICH = ("fet2", "fetn", "fet3", "hall", "hallbar")
-    _ALL = _RICH + ("3term",)
-
     def _build_params(self, parent):
         sec = W.Section(parent, "Pattern & Routing",
                         "Pick a device pattern, then click a flake")
@@ -549,15 +593,15 @@ class AutoDrawTab(Tab):
         prow.columnconfigure(0, minsize=110)
         ttk.Label(prow, text="Pattern", style="Secondary.TLabel"
                   ).grid(row=0, column=0, sticky="w")
-        self._pattern_label = tk.StringVar(value=self._PATTERNS[0][0])
-        combo = ttk.Combobox(prow, textvariable=self._pattern_label, width=17,
+        self._pattern_label = tk.StringVar(value=self._patterns[0][0])
+        combo = ttk.Combobox(prow, textvariable=self._pattern_label, width=22,
                              state="readonly",
-                             values=[lbl for lbl, _ in self._PATTERNS])
+                             values=[lbl for lbl, _ in self._patterns])
         combo.grid(row=0, column=1, sticky="w")
         combo.bind("<<ComboboxSelected>>", self._on_pattern_change)
 
         # Every parameter field (created unpacked); visibility is per-pattern.
-        RICH, ALL = self._RICH, self._ALL
+        RICH, ALL = self._rich, self._all
         self._wire = W.LabeledField(body, "Wire width", unit="µm", width=8, initial="1.0")
         self._gap = W.LabeledField(body, "Gap", unit="µm", width=8, initial="1.0")
         self._overhang = W.LabeledField(body, "Pad overhang", unit="µm", width=8, initial="7.0")
@@ -571,6 +615,28 @@ class AutoDrawTab(Tab):
         self._timeout = W.LabeledField(body, "Timeout", unit="s", width=8, initial="10")
         self._etch = W.LabeledField(body, "Etch shorts", unit="0/1", width=8, initial="1")
         self._avoid = W.LabeledField(body, "Avoid particles", unit="0/1", width=8, initial="0")
+        # Etched-shape geometry (shape_params). BLANK = let the generator
+        # auto-fit the largest that fits, which is its documented contract and
+        # the right default — so these start empty and stay empty unless asked.
+        self._shape_len = W.LabeledField(body, "Shape length", unit="µm", width=8, initial="")
+        self._shape_aspect = W.LabeledField(body, "Shape aspect", unit="L/W", width=8, initial="")
+        self._neck_w = W.LabeledField(body, "Neck width", unit="µm", width=8, initial="")
+        self._neck_len = W.LabeledField(body, "Neck length", unit="µm", width=8, initial="")
+        self._r_out = W.LabeledField(body, "Outer radius", unit="µm", width=8, initial="")
+        self._r_in = W.LabeledField(body, "Inner radius", unit="µm", width=8, initial="")
+        self._slot_deg = W.LabeledField(body, "Slot angle", unit="deg", width=8, initial="")
+        # Virtual pads — for substrates with no contact pads at all. Both flags
+        # default OFF: firing automatically would quietly turn today's honest
+        # "no contact pads detected" failure into a device wired to pads that
+        # do not exist on the chip.
+        self._vpads = W.LabeledField(body, "Virtual pads if none", unit="0/1", width=8, initial="0")
+        self._vpads_force = W.LabeledField(body, "Force virtual pads", unit="0/1", width=8, initial="0")
+        self._vpad_size = W.LabeledField(body, "Virtual pad size", unit="µm", width=8, initial="")
+        self._vpad_dist = W.LabeledField(body, "Virtual pad dist", unit="µm", width=8, initial="")
+        # Etch everything except the target.
+        self._etch_around = W.LabeledField(body, "Etch around target", unit="0/1", width=8, initial="0")
+        self._etch_margin = W.LabeledField(body, "Etch margin", unit="µm", width=8, initial="12.5")
+        self._etch_keep_metal = W.LabeledField(body, "Etch keeps metal", unit="0/1", width=8, initial="0")
         # The MAIN panel keeps only what is tuned per flake, in this order.
         # (field, patterns it applies to) — packed in this order when visible.
         self._param_rows = [
@@ -584,15 +650,31 @@ class AutoDrawTab(Tab):
         # never packed — so `.var` stays live and _PREF_FIELDS / _read_params /
         # the prefs round-trip keep working untouched. The dialog just mounts
         # entries bound to those same vars.
-        # (field, patterns, label, unit)
+        # (field, patterns, label, unit). A "0/1" unit renders as a checkbox.
         self._settings_rows = [
-            (self._chanw, ("fet2", "fetn"), "Channel width", "µm"),
+            # channel width is also the default width/arm width of the etched
+            # shapes that have one (the generator's ctx["channel_w"])
+            (self._chanw, ("fet2", "fetn") + _CHANW_SHAPES, "Channel width", "µm"),
+            (self._shape_len, ("rect_bar", "cross", "ribbon"), "Shape length", "µm"),
+            (self._shape_aspect, ("hallbar", "rect_bar", "ribbon"), "Shape aspect", "L/W"),
+            (self._neck_w, ("ribbon",), "Neck width", "µm"),
+            (self._neck_len, ("ribbon",), "Neck length", "µm"),
+            (self._r_out, ("corbino",), "Outer radius", "µm"),
+            (self._r_in, ("corbino",), "Inner radius", "µm"),
+            (self._slot_deg, ("corbino",), "Slot angle", "deg"),
             (self._hallspace, ("hallbar",), "Hall spacing", "µm"),
             (self._rot, ("fet2", "fetn"), "Rotation", "deg"),
             (self._padthresh, RICH, "Pad thresh", ""),
             (self._timeout, RICH, "Timeout", "s"),
             (self._etch, ("fet2", "fetn"), "Etch shorts", "0/1"),
             (self._avoid, RICH, "Avoid particles", "0/1"),
+            (self._vpads, RICH, "Virtual pads if none", "0/1"),
+            (self._vpads_force, RICH, "Force virtual pads", "0/1"),
+            (self._vpad_size, RICH, "Virtual pad size", "µm"),
+            (self._vpad_dist, RICH, "Virtual pad dist", "µm"),
+            (self._etch_around, RICH, "Etch around target", "0/1"),
+            (self._etch_margin, RICH, "Etch margin", "µm"),
+            (self._etch_keep_metal, RICH, "Etch keeps metal", "0/1"),
         ]
 
         # Method + Generate live at the bottom; params pack in front of them.
@@ -760,7 +842,7 @@ class AutoDrawTab(Tab):
 
     def _pattern_code(self) -> str:
         lbl = self._pattern_label.get()
-        for l, code in self._PATTERNS:
+        for l, code in self._patterns:
             if l == lbl:
                 return code
         return "fet2"
@@ -1238,6 +1320,33 @@ class AutoDrawTab(Tab):
             return
         self._route(*self._last_click)
 
+    @staticmethod
+    def _opt_float(field):
+        """A field's value, or None when it is blank.
+
+        Blank and 0 must not collapse: for the optional generator params, blank
+        means "auto-fit / scale with the flake", while 0 is a real request for a
+        degenerate shape. ``float(x or 0)`` would silently turn the former into
+        the latter."""
+        s = field.get().strip()
+        return float(s) if s else None      # ValueError -> _read_params' guard
+
+    def _read_shape_params(self, pattern, ppu):
+        """The current pattern's ``shape_params``, in px.
+
+        Only the keys that apply to this shape are considered, and any the user
+        left blank are OMITTED rather than defaulted — that is what lets the
+        generator auto-fit them to the largest that fits."""
+        out = {}
+        for key, attr, pats, is_len in _SHAPE_PARAMS:
+            if pattern not in pats:
+                continue
+            v = self._opt_float(getattr(self, attr))
+            if v is None:
+                continue
+            out[key] = v * ppu if is_len else v
+        return out
+
     def _read_params(self):
         """Read the µm / count parameter fields into engine kwargs (px where the
         engine wants pixels; µm are converted via the µm/px scale). Returns a
@@ -1257,6 +1366,15 @@ class AutoDrawTab(Tab):
             timeout = float(self._timeout.get() or 10.0)
             etch = float(self._etch.get() or 1.0) > 0.5
             avoid = float(self._avoid.get() or 0.0) > 0.5
+            pattern = self._pattern_code()
+            shape_params = self._read_shape_params(pattern, ppu)
+            vpads = float(self._vpads.get() or 0.0) > 0.5
+            vpads_force = float(self._vpads_force.get() or 0.0) > 0.5
+            vpad_size_um = self._opt_float(self._vpad_size)
+            vpad_dist_um = self._opt_float(self._vpad_dist)
+            etch_around = float(self._etch_around.get() or 0.0) > 0.5
+            etch_margin_um = self._opt_float(self._etch_margin)
+            etch_keep_metal = float(self._etch_keep_metal.get() or 0.0) > 0.5
         except ValueError:
             return None
         return {
@@ -1267,6 +1385,18 @@ class AutoDrawTab(Tab):
             "etch_bridges": etch, "avoid_particles": avoid,
             "hall_pairs": int(hall_pairs), "channel_w": chan_w_um * ppu,
             "hall_spacing": (hall_space_um * ppu if hall_space_um > 0 else None),
+            # None here means "generator decides": blank shape params auto-fit,
+            # and blank virtual-pad sizes scale with the flake.
+            "shape_params": shape_params or None,
+            "virtual_pads": vpads, "force_virtual_pads": vpads_force,
+            "virtual_pad_px": (vpad_size_um * ppu if vpad_size_um else None),
+            "virtual_pad_dist_px": (vpad_dist_um * ppu if vpad_dist_um else None),
+            "etch_around": etch_around,
+            # the generator's own default is 25 px; keep a physical 12.5 µm here
+            # so the margin means the same thing at any magnification
+            "etch_margin_px": ((etch_margin_um if etch_margin_um is not None
+                                else 12.5) * ppu),
+            "etch_keep_metal": etch_keep_metal,
         }
 
     # ------------------------------------------- per-user prefs / feedback loop
@@ -1358,7 +1488,8 @@ class AutoDrawTab(Tab):
         W.set_window_icon(dlg)
         ttk.Label(dlg, text=f"Generator settings for '{pat}'. Changes apply "
                             "immediately; 'Save my defaults' on the panel keeps "
-                            "them for next time.",
+                            "them for next time. Leave a shape or virtual-pad "
+                            "size blank to let the generator fit it.",
                   style="Secondary.TLabel", wraplength=380, justify="left"
                   ).pack(anchor="w", padx=T.PAD_L, pady=(T.PAD_L, T.PAD))
         rows = [r for r in self._settings_rows if pat in r[1]]
@@ -1371,6 +1502,14 @@ class AutoDrawTab(Tab):
             row.columnconfigure(0, minsize=130)
             ttk.Label(row, text=label, style="Secondary.TLabel"
                       ).grid(row=0, column=0, sticky="w")
+            if unit == "0/1":
+                # A flag reads better as a checkbox, but it stays the SAME
+                # StringVar underneath ("1"/"0"), so _read_params and the prefs
+                # round-trip see exactly what they always did.
+                ttk.Checkbutton(row, variable=field.var, onvalue="1",
+                                offvalue="0", style="TCheckbutton"
+                                ).grid(row=0, column=1, sticky="w")
+                continue
             ttk.Entry(row, textvariable=field.var, width=8,
                       style="Mono.TEntry", font=T.font("mono", T.FS_MD)
                       ).grid(row=0, column=1, sticky="w", padx=(0, T.PAD_S))
@@ -1489,7 +1628,7 @@ class AutoDrawTab(Tab):
         # centres forbid a 2nd shared pad (an accidental parallel connection).
         obstacles, device_pads = self._cross_set()
 
-        if pattern == "3term":
+        if pattern not in self._rich:        # the legacy 3-terminal-T path
             wire_px, gap_px = P["wire_px"], P["gap_px"]
             # the legacy 3-term-T detector only does v1/v2 — map the mask
             # segmenters onto v2
@@ -1608,6 +1747,7 @@ class AutoDrawTab(Tab):
             "leads": list(getattr(res, "leads", None) or []),
             "channel": list(getattr(res, "channel", None) or []),
             "etch": list(getattr(res, "etch", None) or []),
+            "exposure": list(getattr(res, "exposure", None) or []),
             "pads": list(getattr(res, "padrects", None) or []),
             "detected": list(getattr(res, "detected", None) or []),
         }
@@ -1758,7 +1898,7 @@ class AutoDrawTab(Tab):
             self._prefs_to_fields(proj["params"])
         pat = proj.get("pattern")
         if pat:
-            for lbl, code in self._PATTERNS:
+            for lbl, code in self._patterns:
                 if code == pat:
                     self._pattern_label.set(lbl)
                     break
@@ -1779,8 +1919,9 @@ class AutoDrawTab(Tab):
                 triangle=(np.asarray(tri, float) if tri else None),
                 outline=(np.asarray(outline, float) if outline else None),
                 polys=[], channel=g["channel"], etch=g["etch"],
-                contacts=g["contacts"], leads=g["leads"],
-                padrects=g["pads"], detected=g["detected"], msg="")
+                exposure=g["exposure"], contacts=g["contacts"],
+                leads=g["leads"], padrects=g["pads"],
+                detected=g["detected"], msg="")
             self._rebuild_polys(res)
             dev = {"res": res, "obst": [], "edited": bool(d.get("elec_edited")),
                    "padc": [(float(x) + float(w) / 2.0, float(y) + float(h) / 2.0)
@@ -1877,7 +2018,7 @@ class AutoDrawTab(Tab):
     # generator's own geometry lists, so an edit lands on the same arrays the
     # design and the GDS are built from.
 
-    _EDIT_CATS = ("leads", "contacts", "channel", "etch")
+    _EDIT_CATS = ("leads", "contacts", "channel", "etch", "exposure")
 
     def _pick_r(self, screen_px: float = 10.0) -> float:
         """A screen-pixel grab radius converted to image units at this zoom, so
@@ -2182,7 +2323,14 @@ class AutoDrawTab(Tab):
             timeout_s=P["timeout_s"], n_terminals=P["n_terminals"],
             rot_deg=P["rot_deg"], etch_bridges=P["etch_bridges"],
             avoid_particles=P["avoid_particles"], hall_pairs=P["hall_pairs"],
-            channel_w=P["channel_w"], hall_spacing=P["hall_spacing"])
+            channel_w=P["channel_w"], hall_spacing=P["hall_spacing"],
+            shape_params=P["shape_params"], etch_around=P["etch_around"],
+            etch_margin_px=P["etch_margin_px"],
+            etch_keep_metal=P["etch_keep_metal"],
+            virtual_pads=P["virtual_pads"],
+            force_virtual_pads=P["force_virtual_pads"],
+            virtual_pad_px=P["virtual_pad_px"],
+            virtual_pad_dist_px=P["virtual_pad_dist_px"])
         # Normalise every ribbon to a float64 array ONCE, here. Everything
         # downstream (res.polys, obstacles) then references these same array
         # objects, so an in-place vertex drag shows up in the design without a
@@ -2196,6 +2344,9 @@ class AutoDrawTab(Tab):
             outline=outline, polys=[],
             channel=[np.asarray(p, float) for p in (d.get("channel") or [])],
             etch=[np.asarray(p, float) for p in (d.get("etch") or [])],
+            # the region to REMOVE (etched shapes, and etch_around); the mask is
+            # exposure MINUS channel
+            exposure=[np.asarray(p, float) for p in (d.get("exposure") or [])],
             contacts=contacts, leads=leads,
             # generated pad rects [x,y,w,h]: metal, but not editable ribbons
             padrects=[tuple(float(t) for t in r) for r in (d.get("pads") or [])],
@@ -2303,13 +2454,16 @@ class AutoDrawTab(Tab):
                 elif cat == "channel":              # etch-protect keep region
                     for poly in (getattr(res, "channel", None) or []):
                         draw_poly(poly, col, width=1, dash=(2, 2))
-                else:                               # contacts / leads / etch
+                else:                       # contacts / leads / etch / exposure
                     seq = getattr(res, cat, None)
                     if legacy and cat == "leads":
                         seq = res.polys
+                    # etch/exposure are REGIONS, not metal: outline them so the
+                    # frame underneath stays readable
+                    region = cat in ("etch", "exposure")
                     for poly in (seq or []):
-                        draw_poly(poly, col, fill=(cat != "etch"),
-                                  dash=((2, 2) if cat == "etch" else None))
+                        draw_poly(poly, col, fill=not region,
+                                  dash=((2, 2) if region else None))
 
     # --------------------------------------------------------- run strip
 
