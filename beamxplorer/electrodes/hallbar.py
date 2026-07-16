@@ -1,19 +1,33 @@
-"""Hall-bar device geometry: an etch-protect channel shape + electrode contacts.
+"""Etched-device geometry: an etch-protect channel shape + electrode contacts.
 
 A Hall bar = a straight channel (length L, width W, **L/W >= 3** for <1% geometric error)
 with a **current pair** at the two ENDS (longitudinal) and one or more **transverse pairs**
 of narrow side ARMS (voltage probes; arm width << W so they barely perturb the current).
 Fabrication is two masks: metal leads, then an etch that REMOVES the 2D material everywhere
-except the Hall-bar shape. So this module emits:
+except the device shape. So every shape here emits the same two things:
 
-- ``protect``: the polygons to KEEP (bar + arms) -> the etch layer (everything else in the
-  flake footprint is etched away). Emitted as separate overlapping rectangles; a mask layer
-  unions them, so no polygon clipper is needed.
-- ``contacts``: metal contact anchors on the material (2 current at the bar ends + 2 per
-  transverse pair at the arm tips) with an outward direction -> leads route out to the pads.
+- ``protect``: the polygons to KEEP -> the etch layer (everything else in the flake footprint
+  is etched away). Emitted as separate overlapping rectangles; a mask layer unions them, so no
+  polygon clipper is needed.
+- ``contacts``: metal contact anchors on the material, each ``{anchor, outDir, kind, width}``
+  (+ optional ``poly`` = the contact metal drawn verbatim, for shapes a straight stub can't
+  express) -> leads route out to the pads.
+
+Shapes (all fit inside a triangular flake; ``generate.ETCH_SHAPES`` is the registry that
+picks one):
+
+===========  ===================================================================
+Hall bar     :func:`fit_hall_bar_in_triangle` -- bar + transverse voltage arms.
+rectangle    :func:`fit_rect_bar_in_triangle` -- plain bar, 2 end contacts.
+cross        :func:`fit_cross_in_triangle` -- van der Pauw / Greek cross, 4 arms.
+ribbon       :func:`fit_ribbon_in_triangle` -- rectangle bar with a narrow neck.
+Corbino      :func:`fit_corbino_in_triangle` -- annular channel (see its note on
+             the radial slot -- a true closed annulus is not single-layer fabricable).
+===========  ===================================================================
 
 Pure numpy geometry (no GUI). Coordinates are ``[col, row]``. Refs: Hall-bar aspect L/W>=3
-and narrow-arm rules are standard (Lake Shore Hall handbook; Neumann 2018 AIP Adv 8 095320).
+and narrow-arm rules are standard (Lake Shore Hall handbook; Neumann 2018 AIP Adv 8 095320);
+van der Pauw cross arms should be long vs. wide so the contacts sit off the active square.
 """
 from __future__ import annotations
 
@@ -94,19 +108,34 @@ def hall_bar_geometry(center, direction, L, W, *, n_pairs=2, arm_w=None, arm_len
             "arm_us": [float(u) for u in us]}
 
 
+def _inside_by(pt, v, margin):
+    """True if ``pt`` lies inside triangle ``v`` AND is at least ``margin`` px from all three
+    edges. A triangle is convex, so this is exact: the point must be on the inward side of
+    every edge by at least ``margin``."""
+    pt = np.asarray(pt, float); v = np.asarray(v, float); cen = v.mean(0)
+    for i in range(3):
+        a = v[i]; d = v[(i + 1) % 3] - a
+        n = np.array([-d[1], d[0]], float); ln = float(np.hypot(*n))
+        if ln < 1e-9:
+            return False                             # degenerate edge
+        n /= ln
+        if np.dot(n, cen - a) < 0:
+            n = -n                                  # inward normal
+        if float(np.dot(n, pt - a)) < margin:
+            return False
+    return True
+
+
 def _all_inside(geom, v, margin):
-    """True if every protect-poly corner AND arm-tip contact is inside triangle ``v`` by
-    ``margin`` (contacts of kind 'current' at the bar ends are allowed on/near the edge --
-    they exit to leads). Uses a shrink-toward-centroid margin test."""
-    cen = np.asarray(v, float).mean(0)
+    """True if every protect-poly corner sits inside triangle ``v`` by at least ``margin`` px.
 
-    def inset(pt):                                  # pull pt margin px toward centroid
-        pt = np.asarray(pt, float); dv = cen - pt; n = np.hypot(*dv)
-        return pt + (margin / n) * dv if n > 1e-9 else pt
-
+    Uses the exact per-edge distance test (:func:`_inside_by`). The previous shrink-toward-
+    centroid test PULLED each corner ``margin`` px toward the centroid before testing, which
+    let a shape protruding by less than ``margin`` pass as 'inside' -- on a small flake it
+    accepted crosses/bars hanging clean out of the triangle."""
     for poly in geom["protect"]:
         for corner in poly:
-            if not _point_in_triangle(inset(corner), v):
+            if not _inside_by(corner, v, margin):
                 return False
     return True
 
@@ -143,6 +172,254 @@ def fit_hall_bar_in_triangle(v, *, n_pairs=2, aspect=3.0, margin=3.0, min_width=
                                   arm_len=arm_len, arm_spacing=arm_spacing)
             if _all_inside(g, v, margin):
                 return g
+    return None
+
+
+def _incentre(v):
+    """Incentre of triangle ``v`` = the centre of the largest inscribed circle. The natural
+    anchor for a centred shape (cross / Corbino), unlike the centroid it maximises the
+    clearance to all three edges at once."""
+    v = np.asarray(v, float)
+    a = float(np.hypot(*(v[2] - v[1])))          # side opposite vertex 0
+    b = float(np.hypot(*(v[0] - v[2])))
+    c = float(np.hypot(*(v[1] - v[0])))
+    s = a + b + c
+    return (a * v[0] + b * v[1] + c * v[2]) / s if s > 1e-9 else v.mean(0)
+
+
+def _inradius(v):
+    """Radius of the largest circle inscribed in triangle ``v`` (area / semi-perimeter)."""
+    v = np.asarray(v, float)
+    a = float(np.hypot(*(v[2] - v[1]))); b = float(np.hypot(*(v[0] - v[2])))
+    c = float(np.hypot(*(v[1] - v[0]))); s = 0.5 * (a + b + c)
+    e1 = v[1] - v[0]; e2 = v[2] - v[0]
+    area = abs(0.5 * float(e1[0] * e2[1] - e1[1] * e2[0]))   # 2-D cross (np.cross is 3-D only)
+    return area / s if s > 1e-9 else 0.0
+
+
+def _long_edge(v):
+    """``(a, b, d, p)`` for the LONGEST edge of ``v``: its two ends, its unit direction ``d``
+    and the unit normal ``p`` pointing INTO the triangle. Shapes align to this edge -- it is
+    the widest span the flake offers, so the biggest device fits along it."""
+    v = np.asarray(v, float); cen = v.mean(0)
+    (a, b) = max([(v[i], v[(i + 1) % 3]) for i in range(3)],
+                 key=lambda s: np.hypot(*(s[1] - s[0])))
+    d = _unit(b - a); p = np.array([-d[1], d[0]])
+    if np.dot(p, cen - (a + b) / 2.0) < 0:
+        p = -p
+    return a, b, d, p
+
+
+# ------------------------------------------------------------------ rectangle bar
+
+def rect_bar_geometry(center, direction, L, W):
+    """Plain rectangular channel: a bar of length ``L`` along unit ``direction`` and width
+    ``W``, with ONE current contact at each end spanning the full channel width. This is the
+    Hall bar without the transverse voltage arms -- a 2-terminal etched channel, the simplest
+    way to force a UNIFORM channel width (and hence a defined L/W) out of a ragged flake.
+
+    Returns the standard shape dict (``protect`` = the bar to keep, ``contacts`` = the 2 end
+    terminals)."""
+    c = np.asarray(center, float); d = _unit(direction); p = np.array([-d[1], d[0]])
+    L = float(L); W = float(W)
+    bar = _rect(c, d, p, L, W)
+    contacts = [{"anchor": c + (L / 2.0) * d, "outDir": d, "kind": "current", "width": W},
+                {"anchor": c - (L / 2.0) * d, "outDir": -d, "kind": "current", "width": W}]
+    return {"bar": bar, "protect": [bar], "contacts": contacts, "L": L, "W": W,
+            "center": c, "dir": d}
+
+
+def fit_rect_bar_in_triangle(v, *, width=None, length=None, aspect=3.0, margin=3.0,
+                             min_width=8.0):
+    """Inscribe a rectangular bar in triangle ``v`` (3x2), along its LONGEST edge.
+
+    ``width`` / ``length`` (px) pin those dimensions; whichever is left ``None`` is derived
+    (from ``aspect`` = L/W) or swept for the largest that fits. Pinning BOTH means an exact
+    bar: it is placed if it fits anywhere along the edge and ``None`` is returned if it does
+    not -- an honest failure beats silently shrinking a bar the user asked for by size.
+    ``margin`` px is kept inside the flake. Returns a :func:`rect_bar_geometry` dict or None."""
+    v = np.asarray(v, float)
+    a, b, d, p = _long_edge(v)
+    edge_len = float(np.hypot(*(b - a)))
+    shrink = (0.9, 0.78, 0.66, 0.55, 0.45, 0.36, 0.28, 0.22)
+    if width is not None and length is not None:
+        cands = [(float(length), float(width))]           # exact bar: fits or fails
+    elif width is not None:
+        cands = [(edge_len * f, float(width)) for f in shrink]
+    elif length is not None:
+        cands = [(float(length), float(length) / aspect * f) for f in (1.0, 0.85, 0.7, 0.55)]
+    else:
+        cands = [(edge_len * f, edge_len * f / aspect) for f in shrink]
+    for (L, W) in cands:
+        if L <= 0 or W < min_width:
+            continue
+        for off in (W / 2.0 + margin) * np.array([1.0, 1.35, 0.75, 1.7, 2.1, 0.5]):
+            g = rect_bar_geometry((a + b) / 2.0 + off * p, d, L, W)
+            if _all_inside(g, v, margin):
+                return g
+    return None
+
+
+# ------------------------------------------------------- van der Pauw / Greek cross
+
+def cross_geometry(center, direction, arm_len, arm_w):
+    """Greek cross (van der Pauw): two ``arm_len`` x ``arm_w`` bars crossed at 90 deg, with a
+    contact at each of the 4 arm TIPS. Sheet resistance + Hall are measured by cycling
+    current/voltage around the 4 terminals; the active area is the central square, and the
+    contacts sit out at the arm tips so their size/placement error barely perturbs it (the
+    reason a cross beats bare corner contacts on a square).
+
+    ``direction`` orients the first bar; the second is perpendicular to it."""
+    c = np.asarray(center, float); d = _unit(direction); p = np.array([-d[1], d[0]])
+    arm_len = float(arm_len); arm_w = float(arm_w)
+    bar_d = _rect(c, d, p, arm_len, arm_w)            # along d
+    bar_p = _rect(c, d, p, arm_w, arm_len)            # across d
+    contacts = [{"anchor": c + s * (arm_len / 2.0) * u, "outDir": s * u,
+                 "kind": "vdp", "width": arm_w}
+                for (u, s) in ((d, 1.0), (d, -1.0), (p, 1.0), (p, -1.0))]
+    return {"protect": [bar_d, bar_p], "contacts": contacts, "center": c, "dir": d,
+            "arm_len": arm_len, "arm_w": arm_w}
+
+
+def fit_cross_in_triangle(v, *, arm_len=None, arm_w=None, arm_w_frac=0.34, margin=3.0,
+                          min_width=6.0):
+    """Inscribe a van der Pauw / Greek cross in triangle ``v``, centred on the INCENTRE (the
+    point furthest from all three edges -- a cross needs room in 4 directions, so unlike the
+    bar shapes it cannot hug an edge). Oriented along the longest edge.
+
+    ``arm_len`` / ``arm_w`` (px) pin the geometry; otherwise the arm span is swept down from
+    ~2x the inradius and ``arm_w`` follows ``arm_w_frac``. Returns a :func:`cross_geometry`
+    dict or None if no cross of arm width >= ``min_width`` fits."""
+    v = np.asarray(v, float)
+    _, _, d, _ = _long_edge(v)
+    centers = [_incentre(v), v.mean(0)]
+    r = _inradius(v)
+    lens = [float(arm_len)] if arm_len is not None else \
+           [2.0 * r * f for f in (1.25, 1.1, 0.95, 0.8, 0.66, 0.52, 0.4, 0.3)]
+    for L in lens:
+        w = float(arm_w) if arm_w is not None else max(min_width, arm_w_frac * L)
+        if L <= w or w < min_width:
+            continue
+        for c0 in centers:
+            g = cross_geometry(c0, d, L, w)
+            if _all_inside(g, v, margin):
+                return g
+    return None
+
+
+# ------------------------------------------------------ nanoribbon / constriction
+
+def ribbon_geometry(center, direction, L, W, neck_w, neck_len):
+    """Nanoribbon / constriction: a rectangle bar (``L`` x ``W``) pinched to ``neck_w`` over
+    its central ``neck_len`` -- the current is forced through the narrow neck (a quantum point
+    contact / ballistic constriction), while the wide ends keep the contact resistance low.
+
+    ``protect`` is emitted as 3 overlapping rects (left shoulder, neck, right shoulder); the
+    mask layer unions them, so no polygon clipper is needed. Contacts are at the two ends."""
+    c = np.asarray(center, float); d = _unit(direction); p = np.array([-d[1], d[0]])
+    L = float(L); W = float(W); neck_w = float(neck_w); neck_len = float(neck_len)
+    neck_len = min(neck_len, L)                       # a neck cannot exceed the bar
+    seg = (L - neck_len) / 2.0
+    protect = [_rect(c, d, p, neck_len, neck_w)]
+    if seg > 1e-6:                                    # shoulders (absent if the neck is all of L)
+        protect += [_rect(c - (neck_len / 2.0 + seg / 2.0) * d, d, p, seg, W),
+                    _rect(c + (neck_len / 2.0 + seg / 2.0) * d, d, p, seg, W)]
+    contacts = [{"anchor": c + (L / 2.0) * d, "outDir": d, "kind": "current", "width": W},
+                {"anchor": c - (L / 2.0) * d, "outDir": -d, "kind": "current", "width": W}]
+    return {"protect": protect, "contacts": contacts, "L": L, "W": W, "neck_w": neck_w,
+            "neck_len": neck_len, "center": c, "dir": d}
+
+
+def fit_ribbon_in_triangle(v, *, width=None, length=None, neck_w=None, neck_len=None,
+                           neck_w_frac=0.3, neck_len_frac=0.25, aspect=3.0, margin=3.0,
+                           min_width=8.0, min_neck=2.0):
+    """Inscribe a nanoribbon in triangle ``v``: fit the enclosing rectangle bar (same rules as
+    :func:`fit_rect_bar_in_triangle`), then pinch its centre. The ribbon is a SUBSET of that
+    bar, so if the bar fits the ribbon fits -- no second containment sweep is needed.
+
+    ``neck_w`` / ``neck_len`` (px) pin the constriction; otherwise they follow ``neck_w_frac``
+    (of W) and ``neck_len_frac`` (of L). Returns a :func:`ribbon_geometry` dict or None."""
+    g = fit_rect_bar_in_triangle(v, width=width, length=length, aspect=aspect,
+                                 margin=margin, min_width=min_width)
+    if g is None:
+        return None
+    L = g["L"]; W = g["W"]
+    nw = float(neck_w) if neck_w is not None else neck_w_frac * W
+    nl = float(neck_len) if neck_len is not None else neck_len_frac * L
+    if nw < min_neck or nw >= W:                      # neck must be narrower than the bar,
+        return None                                   # else it is just a rectangle bar
+    return ribbon_geometry(g["center"], g["dir"], L, W, nw, nl)
+
+
+# ----------------------------------------------------------------- Corbino disc
+
+def corbino_geometry(center, r_in, r_out, *, escape_dir=(1.0, 0.0), slot_deg=26.0,
+                     band_frac=0.22, n_seg=72):
+    """Corbino-style annular channel: material is kept only between radius ``r_in`` and
+    ``r_out``, with a disc contact inside and a ring contact outside, so current flows
+    RADIALLY -- there is no path along a sample edge (the point of the geometry).
+
+    **The slot.** A textbook Corbino is a closed annulus, and its inner contact can only reach
+    a bond pad by a lead that flies OVER the annulus on a second metal layer. This tool draws a
+    single metal layer, so a closed annulus is not fabricable here: the inner lead would land
+    on the annulus and short the device out. Instead a radial SLOT of ``slot_deg`` is etched
+    through the ring at ``escape_dir`` and the inner lead escapes through it over bare
+    substrate. That makes the keep region a "C" -- one simple concave polygon, so it also needs
+    no hole encoding (the mask is exposure MINUS keep, which cannot express a hole). The cost
+    is that the current path is no longer perfectly radial near the slot; keep ``slot_deg``
+    small. ``band_frac`` sets the ring-contact band width as a fraction of ``r_out``.
+
+    Contacts carry an explicit ``poly`` (a disc / an arc band) because neither is expressible
+    as the straight stub the other shapes use."""
+    c = np.asarray(center, float); r_in = float(r_in); r_out = float(r_out)
+    ed = _unit(escape_dir)
+    a_esc = float(np.arctan2(ed[1], ed[0]))
+    half = np.radians(float(slot_deg)) / 2.0
+    ts = np.linspace(a_esc + half, a_esc + 2.0 * np.pi - half, max(12, int(n_seg)))
+
+    def arc(radius, angles):
+        return np.column_stack([c[0] + radius * np.cos(angles), c[1] + radius * np.sin(angles)])
+
+    ring = np.vstack([arc(r_out, ts), arc(r_in, ts[::-1])])       # the slotted annulus ("C")
+    band = float(band_frac) * r_out
+    outer_metal = np.vstack([arc(r_out + 0.5 * band, ts), arc(r_out - 0.4 * band, ts[::-1])])
+    inner_metal = arc(r_in + 0.25 * (r_out - r_in), np.linspace(0, 2 * np.pi, 48))
+    contacts = [
+        # inner disc: overlaps the C's inner rim, lead escapes radially through the slot
+        {"anchor": c + r_in * ed, "outDir": ed, "kind": "inner", "width": 2.0 * r_in,
+         "poly": inner_metal},
+        # outer ring: opposite the slot, lead exits over bare substrate (no material outside)
+        {"anchor": c - (r_out + 0.5 * band) * ed, "outDir": -ed, "kind": "outer",
+         "width": band, "poly": outer_metal},
+    ]
+    return {"protect": [ring], "contacts": contacts, "center": c, "r_in": r_in,
+            "r_out": r_out, "dir": ed, "slot_deg": float(slot_deg)}
+
+
+def fit_corbino_in_triangle(v, *, r_out=None, r_in=None, r_in_frac=0.35, slot_deg=26.0,
+                            margin=3.0, min_width=6.0, escape_dir=None):
+    """Inscribe a Corbino annulus in triangle ``v``, centred on the INCENTRE and bounded by the
+    inscribed circle (a disc has no long axis to exploit, so the inradius is the hard limit).
+
+    ``r_out`` / ``r_in`` (px) pin the radii; otherwise ``r_out`` is swept down from the
+    inradius and ``r_in`` follows ``r_in_frac``. ``escape_dir`` aims the slot (default: the
+    outward normal of the longest edge, which is where the pads usually are, so the inner
+    lead escapes toward them). Returns a :func:`corbino_geometry` dict, or None if no annulus
+    of channel width >= ``min_width`` fits."""
+    v = np.asarray(v, float)
+    _, _, _, p_in = _long_edge(v)
+    ed = _unit(escape_dir) if escape_dir is not None else -p_in     # outward = toward the pads
+    c0 = _incentre(v)
+    r = _inradius(v)
+    outs = [float(r_out)] if r_out is not None else \
+           [r * f for f in (0.92, 0.8, 0.68, 0.56, 0.45, 0.35)]
+    for ro in outs:
+        ri = float(r_in) if r_in is not None else r_in_frac * ro
+        if ro <= 0 or ri <= 0 or ri >= ro or (ro - ri) < min_width:
+            continue
+        g = corbino_geometry(c0, ri, ro, escape_dir=ed, slot_deg=slot_deg)
+        if _all_inside(g, v, margin):
+            return g
     return None
 
 
