@@ -282,6 +282,10 @@ class AutoDrawTab(Tab):
         self._img_path = None       # source image path (saved into a project)
         self._proj_path = None      # the .adproj this session was loaded from
         self._pads = None
+        # (key, pads) for the rich path — see _compute_rich. Dropped, not just
+        # invalidated, whenever the frame changes, so a recycled id() in the key
+        # can never alias a stale frame's pads onto a new one.
+        self._pads_cache = None
         self._last_click = None
         self._result = None         # the most-recently routed device (for status)
         self._devices = []          # ALL routed devices: {res, obst, padc}
@@ -857,12 +861,24 @@ class AutoDrawTab(Tab):
         is that the traced polygon must contain the picked triangle's centroid,
         which a leaked or unrelated blob generally will not."""
         try:
+            np = self._mods["np"]
             ss = self._mods["smartselect"]
             rec = self._mods["recognizer"]
-            mask = ss.smart_select(img_u8, (ix, iy))
+            # On a CROP, for the same reason as _click_pick: the flood is
+            # click-local, but handed the whole frame it allocated and walked
+            # 129 MP of masks it never reads away from the click -- 5.1 s of a
+            # 7.0 s click, measured, and the largest single cost left in one.
+            h, w = img_u8.shape[:2]
+            cx, cy = int(round(ix)), int(round(iy))
+            x0 = max(0, cx - _CLICK_WIN); x1 = min(w, cx + _CLICK_WIN)
+            y0 = max(0, cy - _CLICK_WIN); y1 = min(h, cy + _CLICK_WIN)
+            crop = np.ascontiguousarray(img_u8[y0:y1, x0:x1])
+            mask = ss.smart_select(crop, (cx - x0, cy - y0))
             if mask is None:
                 return None
             poly = rec.mask_to_polygon(mask)
+            if poly is not None:
+                poly = np.asarray(poly, float) + [x0, y0]   # rebase to full frame
         except Exception:
             return None                    # tracing is a bonus, never fatal
         if poly is None or len(poly) < 3:
@@ -1153,6 +1169,7 @@ class AutoDrawTab(Tab):
         self._img = img
         self._img_path = path       # a camera grab has no path -> None
         self._pads = None
+        self._pads_cache = None     # new frame -> new pads, never reuse
         self._result = None
         self._devices = []          # a new frame clears all routed devices
         self._design_polys_px = None
@@ -2415,7 +2432,27 @@ class AutoDrawTab(Tab):
         # failed with "no contact pads". detect_pads_in_region renormalises the floor to
         # an absolute ~1400px-window reference, so the same physical pad detects at any
         # box size (and it drops pads clipped by the frame edge, which are unroutable).
-        pads = gen.detect_pads_in_region(src, 0, W, 0, H, pad_thresh=P["pad_thresh"])
+        #
+        # "detect-once, reuse" was only ever true of the legacy path: this one
+        # re-detected every click, and on a 129 MP map that is ~5.0 s of the
+        # ~5.05 s a click costs -- 99% of it, with the router itself at ~0.00 s.
+        # Cache per (frame, pad_thresh): the frame is what the pads are IN, and
+        # pad_thresh is what "a pad" MEANS, so either changing invalidates. Keyed
+        # by id() + shape rather than hashing 129 MP of pixels, which would cost
+        # more than the detection it saves; the frame reset drops the cache
+        # outright, so a recycled id() cannot alias a stale frame's pads.
+        # Key on `img` (== self._img, stable while the frame is loaded), NOT on
+        # img_u8: read_gray builds a fresh array every call, so keying on that
+        # would miss every time and the cache would be dead code.
+        key = (id(img), getattr(img, "shape", None),
+               round(float(P["pad_thresh"]), 6))
+        cached = self._pads_cache
+        if cached is not None and cached[0] == key:
+            pads = cached[1]
+        else:
+            pads = gen.detect_pads_in_region(src, 0, W, 0, H,
+                                             pad_thresh=P["pad_thresh"])
+            self._pads_cache = (key, pads)
         outline = None
         label = None
         conf = 0.0
