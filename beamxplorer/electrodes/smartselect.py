@@ -33,11 +33,48 @@ CLASSES = ["pad", "pad_with_particles", "resist_remnant", "alignment_mark",
            "triangle", "flake", "substrate"]
 
 
+def local_background(img, seed_xy, *, radii=(40, 120)):
+    """Median intensity of an annulus around the click — the substrate NEXT TO the
+    object, which is what "background" has to mean for a click-local decision.
+
+    ``np.median(img)`` is not that. On a dense flake map the whole-image median is
+    taken over a field of flakes, pads and marks, so on a bright-ish substrate it
+    lands close to the seed value, the seed->background gap collapses, the
+    tolerance floors out, and the fill walks from flake to flake across the frame.
+    Measured on a real 129 MP map: one click grew a polygon spanning 112.8 M px —
+    87% of the image — and the caller's only guard (does the outline contain the
+    triangle's centroid?) passes trivially at that size.
+
+    Falls back to the global median only when the annulus lands outside the image.
+    """
+    img = np.asarray(img)
+    H, W = img.shape[:2]
+    sx = int(round(seed_xy[0])); sy = int(round(seed_xy[1]))
+    r_in, r_out = float(radii[0]), float(radii[1])
+    y, x = np.ogrid[:H, :W]
+    d2 = (x - sx) ** 2 + (y - sy) ** 2
+    ring = (d2 >= r_in * r_in) & (d2 <= r_out * r_out)
+    vals = img[ring]
+    if vals.size < 32:                          # annulus off the edge — no better idea
+        return float(np.median(img))
+    # Median, not mean: the annulus WILL clip neighbouring flakes on a dense map,
+    # and the median shrugs those off as long as they are under half of it.
+    return float(np.median(vals))
+
+
 def smart_select(img, seed_xy, *, tolerance=None, seed_radius=4, n_seeds=8,
-                 close_iter=2, min_area=12, max_area_frac=0.7):
+                 close_iter=2, min_area=12, max_area_frac=0.7, max_area_px=None,
+                 bg_radii=(40, 120)):
     """Click -> boolean object mask (or ``None`` if the fill ran away / is empty).
 
-    ``img`` is a 2D uint8 grayscale array; ``seed_xy`` is ``(col, row)`` in it."""
+    ``img`` is a 2D uint8 grayscale array; ``seed_xy`` is ``(col, row)`` in it.
+
+    ``max_area_frac`` is relative to the image GIVEN, so it only bounds anything
+    if you hand this a click-local crop — on a full frame 0.7 permits a blob 70%
+    of the map. Prefer ``max_area_px``: an absolute ceiling in pixels, which is
+    the only bound that means the same thing at any crop size. A caller that
+    knows the scale (µm/px, expected flake size) should always pass one.
+    """
     from skimage.segmentation import flood
     from scipy import ndimage as ndi
 
@@ -50,7 +87,7 @@ def smart_select(img, seed_xy, *, tolerance=None, seed_radius=4, n_seeds=8,
     v0 = float(img[sy, sx])
 
     if tolerance is None:                       # auto: ~half the seed->background gap
-        bg = float(np.median(img))
+        bg = local_background(img, (sx, sy), radii=bg_radii)
         tolerance = float(min(60.0, max(12.0, 0.55 * abs(v0 - bg))))
 
     # multi-seed: the click + a ring of nearby points that are on the SAME object
@@ -76,7 +113,12 @@ def smart_select(img, seed_xy, *, tolerance=None, seed_radius=4, n_seeds=8,
         return None
     mask = lbl == keep
     area = int(mask.sum())
-    if area < min_area or area > max_area_frac * H * W:   # empty / leaked into substrate
+    if area < min_area:
+        return None
+    ceiling = max_area_frac * H * W
+    if max_area_px is not None:                 # absolute beats relative: see docstring
+        ceiling = min(ceiling, float(max_area_px))
+    if area > ceiling:                          # leaked into the substrate
         return None
     return mask
 

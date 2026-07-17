@@ -146,6 +146,18 @@ _VIEW_H = 380
 # reads. See `_click_pick`.
 _CLICK_WIN = 700
 
+# An outline bigger than this multiple of the picked triangle is a leaked fill,
+# not the flake. Generous on purpose: a real triangle inscribes its flake, so an
+# honest outline is only modestly larger (a concave or notched flake can exceed
+# its fitted triangle). A leak overshoots by 100x-40000x, so anything in between
+# is comfortably clear of both.
+_OUTLINE_MAX_TRI_RATIO = 8.0
+
+# Absolute ceiling for a click-grown mask, in px, as a multiple of the click
+# crop. A flake occupying more than this much of a +/-700px window around the
+# click is the fill walking the substrate, not a flake.
+_SMART_MAX_AREA_PX = 0.10 * (2 * _CLICK_WIN) ** 2
+
 # The scene's objects grouped by kind, each with a colour + visibility toggle
 # (canvas) and a GDS layer assignment (export). Mirrors the bench's
 # BUILTIN_LAYERS, but split one-per-GDS-kind so a layer maps to exactly one
@@ -843,12 +855,27 @@ class AutoDrawTab(Tab):
         ROUTER'S PROXY — so irregular, broken and polycrystal flakes can be
         selected and routed like any other. Returns ``(None, None, ...)`` if the
         fill found nothing or ran away into the substrate."""
+        np = self._mods["np"]
         ss = self._mods["smartselect"]
         rec = self._mods["recognizer"]
-        mask, _feats, label, conf = ss.select_and_classify(img_u8, (ix, iy))
+        # Same crop + absolute ceiling as _trace_outline: this is the SAME fill,
+        # and unbounded it walks a dense map from flake to flake. Rebased below.
+        h, w = img_u8.shape[:2]
+        cx, cy = int(round(ix)), int(round(iy))
+        x0 = max(0, cx - _CLICK_WIN); x1 = min(w, cx + _CLICK_WIN)
+        y0 = max(0, cy - _CLICK_WIN); y1 = min(h, cy + _CLICK_WIN)
+        crop = np.ascontiguousarray(img_u8[y0:y1, x0:x1])
+        mask, _feats, label, conf = ss.select_and_classify(
+            crop, (cx - x0, cy - y0), max_area_px=_SMART_MAX_AREA_PX)
         if mask is None:
             return None, None, None, 0.0
-        return (rec.mask_to_triangle(mask), rec.mask_to_polygon(mask),
+
+        def _back(p):                   # crop -> full-frame [x, y]; the mask is
+            if p is None:               # cropped now, so its coords are crop-local
+                return None
+            return np.asarray(p, float) + [x0, y0]
+
+        return (_back(rec.mask_to_triangle(mask)), _back(rec.mask_to_polygon(mask)),
                 label, float(conf))
 
     def _trace_outline(self, img_u8, ix, iy, tri=None):
@@ -873,7 +900,8 @@ class AutoDrawTab(Tab):
             x0 = max(0, cx - _CLICK_WIN); x1 = min(w, cx + _CLICK_WIN)
             y0 = max(0, cy - _CLICK_WIN); y1 = min(h, cy + _CLICK_WIN)
             crop = np.ascontiguousarray(img_u8[y0:y1, x0:x1])
-            mask = ss.smart_select(crop, (cx - x0, cy - y0))
+            mask = ss.smart_select(crop, (cx - x0, cy - y0),
+                                   max_area_px=_SMART_MAX_AREA_PX)
             if mask is None:
                 return None
             poly = rec.mask_to_polygon(mask)
@@ -885,8 +913,22 @@ class AutoDrawTab(Tab):
             return None
         if tri is not None:
             np = self._mods["np"]
-            c = np.asarray(tri, float).mean(0)
+            tri = np.asarray(tri, float)
+            c = tri.mean(0)
             if not _pt_in_poly((float(c[0]), float(c[1])), poly):
+                return None
+            # The triangle and the outline are two independent reads of the SAME
+            # object, so they have to roughly agree — and when the fill leaks they
+            # disagree enormously. Centroid-containment alone cannot see that: a
+            # blob covering most of the frame contains the centroid trivially,
+            # which is exactly how a runaway got drawn over the flake and called
+            # the material. Area is the cheapest thing that disagrees.
+            a_tri = _poly_area(tri)
+            a_poly = _poly_area(np.asarray(poly, float))
+            if a_tri > 0 and a_poly > _OUTLINE_MAX_TRI_RATIO * a_tri:
+                self.bridge.log(
+                    "outline is %.0fx the picked triangle — treating it as a "
+                    "leaked fill and drawing none" % (a_poly / a_tri), "warn")
                 return None
         return poly
 
