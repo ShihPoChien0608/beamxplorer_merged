@@ -85,6 +85,15 @@ instead of 13). Re-run `pip install -e ".[autodraw,dev]"` after any dependency c
 
 Always `compileall` before finishing; clean `__pycache__`/`egg-info`; keep `.venv`.
 
+### Measuring
+
+This file keeps saying *re-measure* — `tools/` is what does it, so re-run a harness instead of
+re-arguing from memory: `detect_benchmark.py` (count / equi% / good% / dup% / time per map),
+`pad_benchmark.py`, `imageops_parity.py` (the cv2-vs-scipy table quoted under Engine internals).
+Test images: the bundled `beamxplorer/electrodes/data/sample_chip.bmp`, and the real ~129 MP maps
+under `auto_pattern\samples\data base\20260609_mapping\{1,4,5}.bmp` (load via
+`recognize.load_image(path, crop=2000)` — never full-frame).
+
 ## Architecture
 
 ### One engine, one home
@@ -111,6 +120,8 @@ globals).
 - `beamxplorer/gui/` — the Tk cockpit. `tabs/autodraw_tab.py` is the AutoDraw workbench.
 - `beamxplorer/electrodes/` — the engine (see below).
 - `beamxplorer/prefs.py` — per-user params/feedback. `beamxplorer/project.py` — `.adproj` save/load.
+  `beamxplorer/errorlog.py` — the persistent on-disk error log (a failure used to reach the status
+  chip, `bridge.log` and a muted label, and survive in **none** of them once the window closed).
 - `beamxplorer/autodraw.py`, `autorun.py`, `_gdswrite.py` — px→µm, multi-site, pure-Python GDS.
 
 ### Engine internals
