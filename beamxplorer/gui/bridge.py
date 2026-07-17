@@ -124,6 +124,17 @@ class Bridge:
         self._q.put(_Signal(topic, payload))
 
     def log(self, message: str, level: str = "info") -> None:
+        # Tee failures to the persistent error log. Every tab already funnels
+        # through here, so this is the one place that catches them all — and the
+        # Console tab it posts to dies with the process, which is exactly the
+        # problem. `info` chatter is deliberately not persisted: the file is for
+        # reading after something went wrong.
+        if level in ("warn", "warning", "error"):
+            try:
+                from .. import errorlog
+                errorlog.record(message, level=level, source="app")
+            except Exception:
+                pass
         self._post("log", {"message": message, "level": level})
 
     # --------------------------------------------------------------- pump

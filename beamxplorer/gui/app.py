@@ -43,6 +43,16 @@ class CockpitApp:
         self.transport = transport
         self._estop_active = False
 
+        # Persist failures before anything can fail. Chiefly this hooks Tk's
+        # report_callback_exception: without it, an exception in ANY widget
+        # callback is swallowed by Tk and printed to a stderr that a windowed
+        # app launched from run.bat does not have.
+        try:
+            from .. import errorlog
+            self.error_log_path = errorlog.install(root)
+        except Exception:
+            self.error_log_path = None
+
         root.title("NANYTE BEAM — Cockpit")
         root.configure(bg=T.BG)
         root.minsize(980, 680)
