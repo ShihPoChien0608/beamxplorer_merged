@@ -43,11 +43,29 @@ from pathlib import Path
 SCHEMA = 2
 
 # Flat baseline (the "_default" bucket). µm / counts, mirroring the AutoDraw tab.
+# Everything here ALWAYS holds a value, so it can carry a default.
 BUILTIN = {
     "wire_um": 1.0, "gap_um": 1.0, "overhang_um": 7.0, "wide_mult": 10.0,
     "pad_thresh": 0.85, "timeout_s": 10.0, "n_terminals": 4, "elec_rot_deg": 0.0,
     "hall_pairs": 2, "chan_w_um": 0.0, "hall_spacing_um": 5.0,
+    # Flags (0/1) + the one always-sized margin. Same rule: never blank.
+    "etch_shorts": 1, "avoid_particles": 0, "virtual_pads": 0,
+    "force_virtual_pads": 0, "etch_around": 0, "etch_keep_metal": 0,
+    "etch_margin_um": 12.5,
 }
+
+#: Persisted, but deliberately WITHOUT a builtin default.
+#:
+#: These are the etched-shape and virtual-pad sizes whose **blank** state means
+#: "let the generator fit the largest that fits" — its documented contract, and
+#: the right default. Giving them a BUILTIN entry would push a hard number into
+#: every one of them on every pattern change and destroy that contract (0 is not
+#: "auto", it asks for a degenerate shape). So absence IS the value: a key is
+#: written only once the user sets it, ``effective_params`` simply omits it
+#: otherwise, and clearing a field back to blank drops the key again.
+OPTIONAL = ("shape_len_um", "shape_aspect", "neck_w_um", "neck_len_um",
+            "r_out_um", "r_in_um", "slot_deg", "vpad_size_um", "vpad_dist_um")
+
 DEFAULT_BUCKET = "_default"
 
 
@@ -127,7 +145,10 @@ def _merged(d: dict, pattern) -> dict:
 
 
 def _clean(params: dict) -> dict:
-    return {k: params[k] for k in BUILTIN if k in params}
+    """Drop anything that isn't a known param. OPTIONAL keys pass through when
+    present — a caller omits them to mean 'unset', so absence is meaningful and
+    must not be back-filled here."""
+    return {k: params[k] for k in (*BUILTIN, *OPTIONAL) if k in params}
 
 
 # ------------------------------------------------------------ effective params
@@ -142,14 +163,13 @@ def effective_params(pattern=None, user=None) -> dict:
 
 def params_provenance(pattern=None, user=None) -> dict:
     """Where each effective value came from: 'builtin' | 'admin' | 'user'.
-    Lets the GUI show why a field has its value."""
+    Lets the GUI show why a field has its value. An OPTIONAL key appears only
+    once someone has actually set it — it has no 'builtin' to fall back to."""
     src = {k: "builtin" for k in BUILTIN}
-    for k in _merged(_load(admin_path()), pattern):
-        if k in src:
-            src[k] = "admin"
-    for k in _merged(_load(user_path(user)), pattern):
-        if k in src:
-            src[k] = "user"
+    for layer, path in (("admin", admin_path()), ("user", user_path(user))):
+        for k in _merged(_load(path), pattern):
+            if k in src or k in OPTIONAL:
+                src[k] = layer
     return src
 
 

@@ -1401,13 +1401,40 @@ class AutoDrawTab(Tab):
 
     # ------------------------------------------- per-user prefs / feedback loop
 
-    # generator param field <-> prefs key (the µm / counts we persist per user)
+    # generator param field <-> prefs key (the µm / counts / flags we persist).
+    # Every field the Settings dialog shows must be reachable from here or one of
+    # the two lists below, or "Save my defaults" silently drops it.
     _PREF_FIELDS = [("wire_um", "_wire"), ("gap_um", "_gap"),
                     ("overhang_um", "_overhang"), ("wide_mult", "_widen"),
                     ("n_terminals", "_nterm"), ("hall_pairs", "_hallpairs"),
                     ("chan_w_um", "_chanw"), ("hall_spacing_um", "_hallspace"),
                     ("elec_rot_deg", "_rot"), ("pad_thresh", "_padthresh"),
-                    ("timeout_s", "_timeout")]
+                    ("timeout_s", "_timeout"),
+                    ("etch_shorts", "_etch"), ("avoid_particles", "_avoid"),
+                    ("virtual_pads", "_vpads"),
+                    ("force_virtual_pads", "_vpads_force"),
+                    ("etch_around", "_etch_around"),
+                    ("etch_keep_metal", "_etch_keep_metal"),
+                    ("etch_margin_um", "_etch_margin")]
+
+    # BLANK-ABLE fields (prefs.OPTIONAL). Blank means "generator fits it", so a
+    # blank is stored by OMITTING the key — never as 0, which asks for a
+    # degenerate shape. Absent on load therefore means "clear the field", not
+    # "leave whatever the last pattern put there".
+    _PREF_FIELDS_OPT = [("shape_len_um", "_shape_len"),
+                        ("shape_aspect", "_shape_aspect"),
+                        ("neck_w_um", "_neck_w"), ("neck_len_um", "_neck_len"),
+                        ("r_out_um", "_r_out"), ("r_in_um", "_r_in"),
+                        ("slot_deg", "_slot_deg"),
+                        ("vpad_size_um", "_vpad_size"),
+                        ("vpad_dist_um", "_vpad_dist")]
+
+    # Flags that change every routed device but live behind Settings…, so a saved
+    # default would apply with nothing on the panel to show for it. Announce them.
+    _STICKY_FLAGS = [("_vpads_force", "forces virtual pads"),
+                     ("_vpads", "falls back to virtual pads"),
+                     ("_etch_around", "etches around the target"),
+                     ("_avoid", "avoids particles")]
 
     def _fields_to_prefs(self):
         out = {}
@@ -1416,27 +1443,76 @@ class AutoDrawTab(Tab):
                 out[key] = float(getattr(self, attr).get())
             except Exception:
                 pass
+        for key, attr in self._PREF_FIELDS_OPT:
+            try:
+                raw = getattr(self, attr).get().strip()
+            except Exception:
+                continue
+            if not raw:
+                continue                    # blank = auto-fit -> omit the key
+            try:
+                out[key] = float(raw)
+            except Exception:
+                pass
         return out
 
-    def _prefs_to_fields(self, params):
+    def _prefs_to_fields(self, params, *, clear_missing=False):
+        """Push saved params into the fields.
+
+        ``clear_missing`` blanks any OPTIONAL field the params don't carry —
+        right when loading a pattern or a project (absent means auto-fit), wrong
+        when applying a sparse suggestion, which must not wipe what's set."""
+        def _put(attr, v):
+            getattr(self, attr).set(f"{v:g}" if isinstance(v, float) else str(v))
+
         for key, attr in self._PREF_FIELDS:
             if key in params and hasattr(self, attr):
-                v = params[key]
-                getattr(self, attr).set(f"{v:g}" if isinstance(v, float)
-                                        else str(v))
+                _put(attr, params[key])
+        for key, attr in self._PREF_FIELDS_OPT:
+            if not hasattr(self, attr):
+                continue
+            if key in params:
+                _put(attr, params[key])
+            elif clear_missing:
+                getattr(self, attr).set("")
+
+    def _sticky_flags_on(self):
+        """Which Settings-only flags are currently ON, in words."""
+        on = []
+        for attr, what in self._STICKY_FLAGS:
+            try:
+                if getattr(self, attr).get().strip() == "1":
+                    on.append(what)
+            except Exception:
+                pass
+        return on
 
     def _load_pattern_prefs(self):
         """Load the effective params for the CURRENT pattern into the fields."""
-        self._prefs_to_fields(prefs.effective_params(self._pattern_code()))
+        self._prefs_to_fields(prefs.effective_params(self._pattern_code()),
+                              clear_missing=True)
+        on = self._sticky_flags_on()
+        if on:
+            # Never silently: a saved flag changes the output of every device and
+            # is invisible until you open Settings…
+            try:
+                self._set_status("Your '%s' defaults: %s — see Settings…"
+                                 % (self._pattern_code(), ", ".join(on)), T.AMBER)
+            except Exception:
+                pass
 
     def _save_my_defaults(self):
         """Save the current fields as THIS user's defaults for THIS pattern.
         No password — the user file is theirs."""
         try:
             pat = self._pattern_code()
-            f = prefs.save_user_params(self._fields_to_prefs(), pattern=pat)
-            self._set_status(f"Saved as your '{pat}' defaults", T.GREEN)
-            self.bridge.log(f"Saved your {pat} defaults -> {f}")
+            saved = self._fields_to_prefs()
+            f = prefs.save_user_params(saved, pattern=pat)
+            # Name the count: the dialog promises these are kept, so say how many
+            # actually were rather than leaving the user to trust it.
+            self._set_status(f"Saved {len(saved)} settings as your '{pat}' "
+                             "defaults", T.GREEN)
+            self.bridge.log(f"Saved your {pat} defaults ({len(saved)} keys) -> {f}")
         except Exception as e:
             self.bridge.log(f"Could not save prefs: {e}", "warn")
 
@@ -1895,7 +1971,10 @@ class AutoDrawTab(Tab):
             self._upp.set(f"{float(proj['scale']):g}")
             self._upp_prov.configure(text="from project", foreground=T.GREEN)
         if proj.get("params"):
-            self._prefs_to_fields(proj["params"])
+            # A project must come back as it was saved: a shape size the project
+            # doesn't carry was blank (auto-fit) when it was saved, so clear it
+            # rather than inherit whatever the current session has typed.
+            self._prefs_to_fields(proj["params"], clear_missing=True)
         pat = proj.get("pattern")
         if pat:
             for lbl, code in self._patterns:
