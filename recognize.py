@@ -55,6 +55,7 @@ from PIL import Image
 
 from beamxplorer import electrodes as ad
 from beamxplorer.electrodes import generate as _gen
+from beamxplorer.electrodes import imsource as _imsource
 from beamxplorer.electrodes.generate import (       # the ONE electrode engine
     ETCH_SHAPES, _bridge_components, _detect_pads_near, _inflate, _point_in_triangle,
     _rect_poly, _route_n, _taper_route, detect_pads_in_region, generate_electrode_polys,
@@ -86,100 +87,16 @@ AUTO_CROP_PX = 2000
 
 # ----------------------------------------------- low-memory region sources
 #
-# The GUI never hands the whole image to matplotlib (AGG can't render arrays
-# wider than 2**23 px and a full 129 MP frame wastes memory); instead it reads
-# only the visible region per zoom level. These "sources" expose a uniform
-# ``region(x0, x1, y0, y1, step)`` over different backends. For a raw BMP the
-# memmap source reads sub-regions straight off disk (the OS pages in just the
-# touched rows), so a crop costs ~its own size in RAM no matter how big the file
-# is — the memory-bounded, no-resolution-loss path the research recommends for
-# flat BMPs (pyvips/OpenSlide/large_image need a tiled pyramid first; Pillow's
-# crop is eager). Anything the memmap can't map falls back to a full decode.
+# These MOVED to the engine (beamxplorer/electrodes/imsource.py) and are re-exported here under
+# their old private names, so `recognize.open_source` / `recognize._ArraySource` keep working.
+# The engine reads images too -- `scan.find_targets` tiles a 129 MP map through `region()`, and
+# `census` opens maps the same way -- and the engine must not import this root front-end. There
+# was already a byte-identical second copy of `_ArraySource` in generate.py; both now alias the
+# one in imsource, so `recognize._ArraySource is gen._ArraySource`.
 
-class _ArraySource:
-    """Region reader backed by an in-memory 2-D uint8 array."""
-
-    def __init__(self, arr):
-        self.arr = np.asarray(arr)
-        self.shape = self.arr.shape[:2]
-
-    def region(self, x0, x1, y0, y1, step=1):
-        return self.arr[y0:y1:step, x0:x1:step]
-
-    def full(self):
-        return self.arr
-
-
-class _BmpMemmapSource:
-    """Region reader for an uncompressed 8-bit BMP via ``numpy.memmap``.
-
-    Honors the BMP pixel-data offset, 4-byte row padding, bottom-up row order,
-    and the (grayscale) palette, which is applied as a lookup table. Sets
-    ``supported=False`` for anything it can't map (compressed, non-8-bit, OS/2
-    header) so callers fall back to a full decode.
-    """
-
-    def __init__(self, path):
-        import struct
-        self.supported = False
-        with open(path, "rb") as f:
-            if f.read(2) != b"BM":
-                return
-            f.seek(10); (data_off,) = struct.unpack("<I", f.read(4))
-            f.seek(14); (dib,) = struct.unpack("<I", f.read(4))
-            if dib < 40:                       # OS/2 BITMAPCOREHEADER, unsupported
-                return
-            f.seek(18); width, height = struct.unpack("<ii", f.read(8))
-            f.seek(28); (bpp,) = struct.unpack("<H", f.read(2))
-            (compression,) = struct.unpack("<I", f.read(4))
-            if bpp != 8 or compression != 0:   # only flat 8-bit BI_RGB
-                return
-            n_pal = (data_off - 14 - dib) // 4
-            if n_pal <= 0:
-                n_pal = 256
-            f.seek(14 + dib)
-            pal = np.frombuffer(f.read(n_pal * 4), np.uint8)
-        pal = pal.reshape(-1, 4)[:, :3].astype(np.float64)        # B, G, R
-        lum = np.clip(np.round(0.114 * pal[:, 0] + 0.587 * pal[:, 1]
-                               + 0.299 * pal[:, 2]), 0, 255).astype(np.uint8)
-        if lum.size < 256:                     # pad with identity just in case
-            lum = np.concatenate([lum, np.arange(lum.size, 256, dtype=np.uint8)])
-        self._lum = lum
-        self._bottom_up = height > 0
-        h = abs(height)
-        stride = ((width * bpp + 31) // 32) * 4
-        self._mm = np.memmap(path, dtype=np.uint8, mode="r",
-                             offset=data_off, shape=(h, stride))
-        self._w = width
-        self.shape = (h, width)
-        self.supported = True
-
-    def _rows(self):
-        rows = self._mm[:, :self._w]
-        return rows[::-1] if self._bottom_up else rows
-
-    def region(self, x0, x1, y0, y1, step=1):
-        x0 = max(0, x0); x1 = min(self.shape[1], x1)
-        y0 = max(0, y0); y1 = min(self.shape[0], y1)
-        sub = self._rows()[y0:y1:step, x0:x1:step]
-        return self._lum[sub]                  # LUT -> grayscale uint8 (copies region)
-
-    def full(self):
-        return self._lum[self._rows()]
-
-
-def open_source(path):
-    """Best region reader for ``path``: a disk-backed BMP memmap when possible,
-    else a full in-memory decode (resolution preserved, bounded by RAM)."""
-    if Path(path).suffix.lower() == ".bmp":
-        try:
-            s = _BmpMemmapSource(path)
-            if s.supported:
-                return s
-        except Exception:
-            pass
-    im = Image.open(str(path)).convert("L")
-    return _ArraySource(np.asarray(im))
+_ArraySource = _imsource.ArraySource
+_BmpMemmapSource = _imsource.BmpMemmapSource
+open_source = _imsource.open_source
 
 
 # --------------------------------------------------------------- discovery

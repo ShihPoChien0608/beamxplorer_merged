@@ -88,27 +88,63 @@ def classify(feats, model=None):
     return (max(scores, key=scores.get) if scores else "other"), scores
 
 
+_PAD = 8                                                # capture the surround ring (dilation<=6)
+
+
+def _classify_object(m, sub, model):
+    """Features + classify for a boolean mask ``m`` over the local crop ``sub``."""
+    from . import census
+
+    if not m.any():
+        return "other", {}
+    feats = census.object_features(m, sub)
+    return classify(feats, model) if feats else ("other", {})
+
+
 def classify_triangle(img, verts, model=None):
     """Rasterise a DETECTED triangle (``verts`` = 3x2 [col,row]) on its local bbox, compute
     ``census.object_features``, and classify. This is the autogen ``--include-class`` gate's
     entry point. Returns ``(label, scores)``."""
-    from . import census
     from skimage.draw import polygon as _poly
 
     img = np.asarray(img, float)
     v = np.asarray(verts, float)
-    pad = 8                                             # capture the surround ring (dilation<=6)
-    x0 = max(0, int(v[:, 0].min()) - pad); x1 = min(img.shape[1], int(v[:, 0].max()) + pad + 1)
-    y0 = max(0, int(v[:, 1].min()) - pad); y1 = min(img.shape[0], int(v[:, 1].max()) + pad + 1)
+    x0 = max(0, int(v[:, 0].min()) - _PAD); x1 = min(img.shape[1], int(v[:, 0].max()) + _PAD + 1)
+    y0 = max(0, int(v[:, 1].min()) - _PAD); y1 = min(img.shape[0], int(v[:, 1].max()) + _PAD + 1)
     if x1 <= x0 or y1 <= y0:
         return "other", {}
     sub = img[y0:y1, x0:x1]
     rr, cc = _poly(v[:, 1] - y0, v[:, 0] - x0, shape=sub.shape)
     m = np.zeros(sub.shape, bool); m[rr, cc] = True
-    if not m.any():
+    return _classify_object(m, sub, model)
+
+
+def classify_mask(img, mask, offset=(0, 0), model=None):
+    """:func:`classify_triangle` for an object given by its MASK instead of a fitted triangle.
+
+    ``mask`` is a bbox-local boolean crop and ``offset`` is ``(x, y) == (col, row)`` of its
+    ``(0,0)`` in ``img``, i.e. exactly what a v2 ``Candidate`` carries. Used by :mod:`scan` for
+    NON-triangular targets, where rasterising the triangle proxy would hand the classifier a
+    region the object does not actually cover. It is also the closer match to how the model was
+    trained -- ``census`` builds its labelled crops from real object masks, not from triangles.
+    Returns ``(label, scores)``.
+    """
+    img = np.asarray(img, float)
+    mask = np.asarray(mask, bool)
+    if not mask.any():
         return "other", {}
-    feats = census.object_features(m, sub)
-    return classify(feats, model) if feats else ("other", {})
+    ox = int(round(float(offset[0]))); oy = int(round(float(offset[1])))
+    rr, cc = np.nonzero(mask)
+    rr = rr + oy; cc = cc + ox                          # -> image coords
+    y0 = max(0, int(rr.min()) - _PAD); y1 = min(img.shape[0], int(rr.max()) + _PAD + 1)
+    x0 = max(0, int(cc.min()) - _PAD); x1 = min(img.shape[1], int(cc.max()) + _PAD + 1)
+    if x1 <= x0 or y1 <= y0:
+        return "other", {}
+    sub = img[y0:y1, x0:x1]
+    yy = rr - y0; xx = cc - x0
+    keep = (yy >= 0) & (yy < sub.shape[0]) & (xx >= 0) & (xx < sub.shape[1])
+    m = np.zeros(sub.shape, bool); m[yy[keep], xx[keep]] = True
+    return _classify_object(m, sub, model)
 
 
 def save_model(model, path=MODEL_PATH):

@@ -32,19 +32,10 @@ import time
 import numpy as np
 
 
-class _ArraySource:
-    """Region reader backed by an in-memory 2-D uint8 array (for the stray-material bridge
-    check; the SDK wraps the camera frame in this)."""
-
-    def __init__(self, arr):
-        self.arr = np.asarray(arr)
-        self.shape = self.arr.shape[:2]
-
-    def region(self, x0, x1, y0, y1, step=1):
-        return self.arr[y0:y1:step, x0:x1:step]
-
-    def full(self):
-        return self.arr
+from .imsource import ArraySource as _ArraySource   # noqa: F401 - re-export: callers use
+# ``gen._ArraySource`` (autorun, pipeline, the AutoDraw tab) to wrap a camera frame for the
+# stray-material bridge check. It used to be a byte-identical copy of the one in recognize.py;
+# both now alias the single definition in imsource.
 
 
 # --- constants ---

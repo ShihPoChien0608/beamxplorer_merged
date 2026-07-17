@@ -121,6 +121,11 @@ class Candidate:
     offset: np.ndarray     # [xOff, yOff]; add to crop-local [x,y] -> image coords
     area: float
     centroid: np.ndarray   # [x, y] in full-image coords
+    split: bool = False    # True = a watershed SUB-region of a clump, not a whole component
+
+
+#: Value of ``Candidate.split`` for each :func:`segment_triangles` pass, named for readability.
+WHOLE, SPLIT = False, True
 
 
 def _cleanup_mask(m):
@@ -145,14 +150,14 @@ def _watershed_peaks(mask, dist, min_distance):
     return watershed(-dist, markers=markers, mask=mask, watershed_line=True)
 
 
-def _region_candidate(rr, cc, rows, cols, area, cen_xy):
+def _region_candidate(rr, cc, rows, cols, area, cen_xy, split=WHOLE):
     pad = 2
     r1p = max(0, int(rr.min()) - pad); r2p = min(rows, int(rr.max()) + pad + 1)
     c1p = max(0, int(cc.min()) - pad); c2p = min(cols, int(cc.max()) + pad + 1)
     cm_crop = np.zeros((r2p - r1p, c2p - c1p), bool)
     cm_crop[rr - r1p, cc - c1p] = True
     return Candidate(mask=cm_crop, offset=np.array([c1p, r1p], float),
-                     area=float(area), centroid=np.asarray(cen_xy, float))
+                     area=float(area), centroid=np.asarray(cen_xy, float), split=split)
 
 
 def segment_triangles(img_d, *, min_area=300, max_area_frac=0.12, grid_thresh=0.80,
@@ -232,7 +237,7 @@ def segment_triangles(img_d, *, min_area=300, max_area_frac=0.12, grid_thresh=0.
             if accepted[rr, cc].sum() > 0.60 * a:
                 continue
             cands.append(_region_candidate(rr, cc, rows, cols, a,
-                                           (p.centroid[1], p.centroid[0])))
+                                           (p.centroid[1], p.centroid[0]), split=WHOLE))
             if p.solidity >= 0.85:
                 accepted[rr, cc] = True
 
@@ -255,7 +260,7 @@ def segment_triangles(img_d, *, min_area=300, max_area_frac=0.12, grid_thresh=0.
         if accepted[rr, cc].sum() > 0.50 * a:        # a clean single already covers it
             continue
         cands.append(_region_candidate(rr, cc, rows, cols, a,
-                                       (p.centroid[1], p.centroid[0])))
+                                       (p.centroid[1], p.centroid[0]), split=SPLIT))
     return cands
 
 
@@ -498,6 +503,92 @@ def _interior_angles_deg(v):
     return out
 
 
+@dataclass
+class TriangleFit:
+    """Outcome of the v2 accept gates for ONE candidate region.
+
+    ``reject`` is ``""`` when accepted, else the name of the FIRST gate that rejected it. The
+    reason matters to :mod:`scan`, which keeps non-triangular blobs: every gate except
+    ``contrast`` is asking "is this a triangle?", so a blob that fails only those is still a real
+    object worth outlining. ``contrast`` alone asks "is this material at all?" -- a region
+    indistinguishable from substrate is junk on any path.
+    """
+    vertices: object            # 3x2 [x,y] in IMAGE coords, or None when nothing fitted
+    score: float
+    residual: float
+    area: float                 # fitted-triangle area (px)
+    reject: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return not self.reject
+
+
+#: Gates that only say "not a triangle" -- see :class:`TriangleFit`.
+SHAPE_REJECTS = ("no_fit", "fit_quality", "side_ratio", "angles", "fill_ratio")
+
+
+def evaluate_triangle_candidate(c, img_d, substrate_i, *, min_score=0.44, max_residual=4.6,
+                                side_ratio_max=2.4, min_fill_ratio=0.70, min_contrast=0.03,
+                                angle_min=37.0, angle_max=83.0) -> TriangleFit:
+    """Fit + gate one :class:`Candidate` -- the per-candidate half of
+    :func:`detect_material_triangles_v2`, factored out so :mod:`scan` applies the SAME gates
+    instead of a second copy of them (the defaults here are that function's defaults, and it is
+    the only caller that sets them).
+
+    ``substrate_i`` is the substrate intensity the caller measured over the whole frame.
+    """
+    v_local, score, residual = fit_triangle_robust(c.mask, max_residual=max_residual)
+    if v_local is None:
+        return TriangleFit(None, 0.0, float(residual), 0.0, "no_fit")
+    v = v_local + c.offset
+    if score < min_score or residual > max_residual:
+        return TriangleFit(v, float(score), float(residual), 0.0, "fit_quality")
+    d = np.array([np.hypot(*(v[0] - v[1])), np.hypot(*(v[1] - v[2])),
+                  np.hypot(*(v[2] - v[0]))])
+    sd = np.sort(d)
+    if sd[0] < 5 or (sd[2] / sd[0]) > side_ratio_max:
+        return TriangleFit(v, float(score), float(residual), 0.0, "side_ratio")
+    ang = _interior_angles_deg(v)               # equilateral gate: reject
+    if not np.all((ang > angle_min) & (ang < angle_max)):  # slivers / merged
+        return TriangleFit(v, float(score), float(residual), 0.0, "angles")
+    t_area = io.polyarea(v[:, 0], v[:, 1])      # clumps / cross-spanning fits
+    if t_area / c.area < min_fill_ratio:
+        return TriangleFit(v, float(score), float(residual), float(t_area), "fill_ratio")
+    if not _triangle_contrast_ok(img_d, v, substrate_i, min_contrast):
+        return TriangleFit(v, float(score), float(residual), float(t_area), "contrast")
+    return TriangleFit(v, float(score), float(residual), float(t_area), "")
+
+
+def mask_contrast_ok(img_d, mask, offset, substrate_i, min_contrast):
+    """The :func:`_triangle_contrast_ok` test over a candidate MASK instead of a fitted triangle.
+
+    For a non-triangular blob the fitted triangle is the wrong region to measure -- it spills over
+    substrate the object does not cover -- so the mask path measures the object itself.
+    """
+    mask = np.asarray(mask, bool)
+    if not mask.any():
+        return False
+    H, W = img_d.shape
+    x0, y0 = int(round(offset[0])), int(round(offset[1]))
+    rr, cc = np.nonzero(mask)
+    rr = rr + y0; cc = cc + x0
+    inside = (rr >= 0) & (rr < H) & (cc >= 0) & (cc < W)
+    if inside.sum() < 10:
+        return False
+    i_in = float(img_d[rr[inside], cc[inside]].mean())
+    return abs(i_in - substrate_i) >= min_contrast
+
+
+def substrate_intensity(img_d, grid_thresh=0.80):
+    """The substrate intensity the v2 gates compare against: the 80th percentile of the
+    non-grid pixels (median if the frame is essentially all grid)."""
+    non_grid = img_d[img_d < grid_thresh]
+    if non_grid.size < 1000:
+        return float(np.median(img_d))
+    return io.prctile(non_grid, 80)
+
+
 def detect_material_triangles_v2(img, *, visualize=False, out_path=None,
                                  min_area=200, max_area_frac=0.12,
                                  solidity_gate=0.65, side_ratio_max=2.4,
@@ -524,11 +615,7 @@ def detect_material_triangles_v2(img, *, visualize=False, out_path=None,
     img_u8, img_d = io.read_gray(img)
     rows, cols = img_d.shape
 
-    non_grid = img_d[img_d < grid_thresh]
-    if non_grid.size < 1000:
-        substrate_i = float(np.median(img_d))
-    else:
-        substrate_i = io.prctile(non_grid, 80)
+    substrate_i = substrate_intensity(img_d, grid_thresh)
 
     cands = segment_triangles(img_d, min_area=min_area, max_area_frac=max_area_frac,
                               grid_thresh=grid_thresh, tophat_radius=tophat_radius,
@@ -536,26 +623,12 @@ def detect_material_triangles_v2(img, *, visualize=False, out_path=None,
 
     keep = []   # (vertices, score, area, centroid)
     for c in cands:
-        v_local, score, residual = fit_triangle_robust(c.mask, max_residual=max_residual)
-        if v_local is None:
-            continue
-        v = v_local + c.offset
-        if score < min_score or residual > max_residual:
-            continue
-        d = np.array([np.hypot(*(v[0] - v[1])), np.hypot(*(v[1] - v[2])),
-                      np.hypot(*(v[2] - v[0]))])
-        sd = np.sort(d)
-        if sd[0] < 5 or (sd[2] / sd[0]) > side_ratio_max:
-            continue
-        ang = _interior_angles_deg(v)               # equilateral gate: reject
-        if not np.all((ang > angle_min) & (ang < angle_max)):  # slivers / merged
-            continue                                # clumps / cross-spanning fits
-        t_area = io.polyarea(v[:, 0], v[:, 1])
-        if t_area / c.area < min_fill_ratio:
-            continue
-        if not _triangle_contrast_ok(img_d, v, substrate_i, min_contrast):
-            continue
-        keep.append((v, float(score), float(t_area), c.centroid))
+        ev = evaluate_triangle_candidate(
+            c, img_d, substrate_i, min_score=min_score, max_residual=max_residual,
+            side_ratio_max=side_ratio_max, min_fill_ratio=min_fill_ratio,
+            min_contrast=min_contrast, angle_min=angle_min, angle_max=angle_max)
+        if ev.ok:
+            keep.append((ev.vertices, ev.score, ev.area, c.centroid))
 
     keep = _triangle_nms(keep, iou_nms_thresh)
 
@@ -573,28 +646,79 @@ def detect_material_triangles_v2(img, *, visualize=False, out_path=None,
     return result
 
 
-def _triangle_nms(keep, iou_thresh):
-    """IoU non-max suppression on triangle polygons (``triangleNMS``)."""
-    if not keep:
-        return keep
-    order = np.argsort([k[1] for k in keep])[::-1]
-    ordered = [keep[i] for i in order]
-    polys = [k[0] for k in ordered]
-    areas = [io.polyarea(p[:, 0], p[:, 1]) for p in polys]
+def nms_indices(polys, scores, iou_thresh):
+    """Indices of ``polys`` surviving IoU non-max suppression, HIGHEST SCORE FIRST.
+
+    The index-returning core of :func:`_triangle_nms`, so a caller carrying richer records than
+    the detector's ``(v, score, area, centroid)`` tuples -- :mod:`scan` dedupes ``Target``\\ s
+    across tile overlaps -- reuses this suppression rather than reimplementing it.
+
+    ``polys`` must be CONVEX (:func:`_convex_intersection_area` is Sutherland-Hodgman); scan
+    passes each target's triangle proxy, never its outline.
+
+    Only pairs that CAN overlap are tested (:func:`_overlap_adjacency`), which is what makes a
+    whole-wafer scan tractable -- 129 MP yields thousands of targets and the all-pairs loop is
+    quadratic. The pruning is exact, not approximate: it can only skip pairs whose intersection
+    is provably empty, so the result is identical to testing every pair.
+    """
+    if len(polys) == 0:
+        return []
+    order = np.argsort([float(s) for s in scores])[::-1]
+    ordered = [np.asarray(polys[i], float) for i in order]
+    areas = [io.polyarea(p[:, 0], p[:, 1]) for p in ordered]
+    adj = _overlap_adjacency(ordered)
 
     kept_flag = [False] * len(ordered)
     for i in range(len(ordered)):
         drop = False
-        for j in range(i):
+        for j in adj[i]:                 # j < i only; the rest cannot intersect poly i
             if not kept_flag[j]:
                 continue
-            inter = _convex_intersection_area(polys[i], polys[j])
+            inter = _convex_intersection_area(ordered[i], ordered[j])
             uni = areas[i] + areas[j] - inter
             if uni > 0 and (inter / uni) > iou_thresh:
                 drop = True
                 break
         kept_flag[i] = not drop
-    return [ordered[i] for i in range(len(ordered)) if kept_flag[i]]
+    return [int(order[i]) for i in range(len(ordered)) if kept_flag[i]]
+
+
+def _overlap_adjacency(polys):
+    """``adj[i]`` = the indices ``j < i`` whose polygon might intersect ``polys[i]``.
+
+    Bounding-circle prune: if two polygons share a point ``p`` then
+    ``|c_i - c_j| <= |c_i - p| + |p - c_j| <= r_i + r_j``, so any pair farther apart than
+    ``r_i + r_j`` provably has an empty intersection and never needs the clip. Querying at the
+    single radius ``2*max(r)`` is a superset of that, so nothing real is skipped.
+    """
+    n = len(polys)
+    adj = [[] for _ in range(n)]
+    if n < 2:
+        return adj
+    cen = np.array([p.mean(0) for p in polys], float)
+    rad = np.array([np.hypot(*(p - p.mean(0)).T).max() for p in polys], float)
+    r_max = float(rad.max())
+    if not np.isfinite(r_max) or r_max <= 0:
+        return adj
+    try:
+        from scipy.spatial import cKDTree
+        pairs = cKDTree(cen).query_pairs(r=2.0 * r_max, output_type="ndarray")
+    except Exception:                    # noqa: BLE001 - fall back to all-pairs
+        for i in range(n):
+            adj[i] = list(range(i))
+        return adj
+    for a, b in pairs:
+        lo, hi = (int(a), int(b)) if a < b else (int(b), int(a))
+        adj[hi].append(lo)
+    return adj
+
+
+def _triangle_nms(keep, iou_thresh):
+    """IoU non-max suppression on triangle polygons (``triangleNMS``)."""
+    if not keep:
+        return keep
+    idx = nms_indices([k[0] for k in keep], [k[1] for k in keep], iou_thresh)
+    return [keep[i] for i in idx]
 
 
 def _convex_intersection_area(A, B):

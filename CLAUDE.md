@@ -80,7 +80,7 @@ no error. Pass `PYTHONPATH=<worktree>` for any script outside the tree, and prin
 `beamxplorer.__file__` before believing a measurement.
 
 ```bash
-# tests (209 as of 2026-07-17)
+# tests (299 as of 2026-07-17)
 PYTHONIOENCODING=utf-8 ./.venv/Scripts/python.exe -m pytest tests/ -q
 ```
 
@@ -132,6 +132,12 @@ globals).
   `tabs/camera.py`, `motion.py`, `telemetry.py`), QUEUE, AUTODRAW (`tabs/autodraw_tab.py`, the
   workbench), CONSOLE.
 - `beamxplorer/electrodes/` — the engine (see below).
+- `beamxplorer/electrodes/imsource.py` — the region readers (`open_source`, `ArraySource`,
+  `BmpMemmapSource`). They **live in the engine**, because the engine reads images too (`scan`,
+  `census`) and must not import the root front-end. `recognize.py` re-exports the old private
+  names (`_ArraySource`, `_BmpMemmapSource`, `open_source`) and `generate.py` re-exports
+  `_ArraySource`, so `recognize._ArraySource is gen._ArraySource` — they used to be two
+  byte-identical copies.
 - `beamxplorer/prefs.py` — per-user params/feedback. `beamxplorer/project.py` — `.adproj` save/load.
   `beamxplorer/errorlog.py` — the persistent on-disk error log (a failure used to reach the status
   chip, `bridge.log` and a muted label, and survive in **none** of them once the window closed).
@@ -151,6 +157,29 @@ globals).
 - **Detection paths:** `v2` (default; robust classical ensemble + watershed + RANSAC 3-line fit),
   `v1` (simple classical), `smart` (irregular/non-triangle targets via `smartselect`), `opencv`
   (`cv2.grabCut` click-to-mask), `dl` (optional ONNX/SAM backends, import-guarded).
+- **Whole-map scan:** `scan.find_targets(src)` — the tiled front door to v2 for an image too big
+  to detect full-frame. Tiles → per-tile v2 → drop anything touching a **cut** edge (a seam, never
+  the image border; the neighbour tile holds it whole) → global triangle-IoU NMS. Returns every
+  target with BOTH a routing `triangle` and its editable `outline`; **routing is not implied**.
+  Measured on map 4 (129 MP): **5.4 min, 5962 targets, ~730 MB peak** — vs 2.4 GB for a *single*
+  full-frame float64 copy, before `segment_triangles` builds its ~8 masks.
+  It **reuses** the v2 gates rather than copying them (`evaluate_triangle_candidate`,
+  `nms_indices`, `substrate_intensity` were extracted for exactly that; the extraction is verified
+  bit-identical — 238 triangles / verts sha `0fabd433310fdf2d` on `sample_chip.bmp`).
+  Shape gates run inside detection (they are the detector's own); **size and class run after the
+  NMS**, where `autogen` applies them, which keeps them pure post-filters — a GUI can re-filter one
+  scan client-side and match a re-scan. Gating earlier would let a dropped target's duplicate
+  survive, so a filter could *add* targets.
+- **`scan`'s overlap must exceed the biggest target, and it is CHECKED.** A target wider than the
+  overlap that lies on a seam is cut by every tile that sees it and dropped by all of them — gone,
+  no error, and big flakes make the best devices. So `overlap=0` on a multi-tile image is refused,
+  and a scan that finds a target wider than its own overlap **warns** (`stats["overlap_sufficient"]`).
+  Not hypothetical: map 4's extents are median 32 / p95 76 / p99 124 but **max 320 px**, so the
+  first 256 px default did not cover it — the tail is what bites, not the p95. `OVERLAP_DEFAULT`
+  is 448 for that reason; don't lower it on the strength of the median. Raising it is usually free
+  because the tile count is quantised (384 and 448 give the identical 49/64/64 tiles on maps
+  4/1/2; only at 512 does map 4 pay an extra row). The check found two under-overlapped cases in
+  this repo's own new tests the day it was written.
 - **Etch shapes** are a registry: `ETCH_SHAPES[name]` → fitter. Adding one = a `fit_*_in_triangle` in
   `hallbar.py` + an adapter + a registry entry. `hallbar` is just another entry — that's the proof
   the hook is real. The GUI builds its selector *from* the registry, so a new shape needs no tab edit.
@@ -225,7 +254,20 @@ Signed off 2026-07-16. Each looks like a bug to a fresh reader; each is delibera
   (`_MAX_RESIDUAL_FRAC = 0.05`; a real fit lands at 0.001 of pitch, noise at 0.33). Prefer refusing.
 - **Never hand a full ~129 MP frame to `imshow`** (matplotlib's AGG 2**23-px limit) — re-sample per
   viewport. The maps under auto_pattern's `samples/data base/` are ~129 MP; the batch detector OOMs
-  on them full-frame, so crop or `--downscale`.
+  on them full-frame, so crop, `--downscale`, or use `scan.find_targets` (tiled).
+- **Concentric detections are NOT a dedupe bug.** v2's IoU-NMS keeps a small triangle nested inside
+  a bigger one at the same centroid (4 such pairs in the sample chip's 238; IoU ~0.3-0.45 < the
+  0.45 threshold, IoMin = 1.000). Do not "fix" it with containment suppression: `bilayer` is a
+  trained class and `layer_masks` exists to find layers, so a concentric pair is plausibly a real
+  bilayer island on a monolayer flake — suppressing it deletes physics the operator wants.
+  `scan.find_targets` inherits this deliberately.
+- **`scan`'s `allow_non_triangle` takes only WHOLE components** (`Candidate.split == False`).
+  `segment_triangles` emits both whole components *and* watershed sub-regions; the shape gates are
+  what discard the split pass's debris, so relaxing them without this restriction returns a concave
+  object plus one target per shred (a plus sign scored **5**, four planted blobs scored **15**).
+  Containment can't clean it up after the fact — the enclosing triangle of a concave shape doesn't
+  cover its own arms, so a shred can have **zero** proxy overlap with its parent. The cost is that
+  two *touching* irregular objects stay merged as one blob.
 - **`run.bat` and unescaped `>`.** A menu line `echo ... (click flakes -> electrodes)` had an
   unescaped `>`, which cmd read as a **redirect** — every launch wrote the menu text into a file
   literally named `electrodes)`. Escape as `-^>` in batch echoes.

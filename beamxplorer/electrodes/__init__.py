@@ -79,6 +79,11 @@ from .triangles_v2 import (Candidate, detect_material_triangles_v2,
 # beamxplorer.electrodes.dl_backends. Both stay importable without the extras.
 from .recognizer import (FlakeSegment, classify_flake, detect_flakes,
                          mask_to_polygon, mask_to_triangle, segment_flake)
+# Whole-image tiled scan: every target with its editable outline, memory-bounded on a 129 MP
+# wafer map (the batch detector OOMs full-frame). Routing is NOT implied -- outline first.
+from .imsource import ArraySource, as_source, open_source
+from .scan import (ScanProgress, ScanResult, ShapeFilters, Target, find_targets,
+                   scan_image)
 
 __all__ = [
     # orchestration
@@ -93,6 +98,9 @@ __all__ = [
     # pluggable recogniser (v1/v2/dl) + mask geometry + classification
     "segment_flake", "detect_flakes", "FlakeSegment", "classify_flake",
     "mask_to_polygon", "mask_to_triangle",
+    # whole-image tiled scan + the region sources it reads through
+    "find_targets", "scan_image", "Target", "ShapeFilters", "ScanResult",
+    "ScanProgress", "open_source", "as_source", "ArraySource",
     # assignment + routing
     "assign_electrodes", "Assignment", "Edge",
     "build_electrode_set", "ElectrodeSet", "build_pad_route", "route_pads",
