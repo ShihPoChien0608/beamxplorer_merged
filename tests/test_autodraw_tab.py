@@ -568,3 +568,97 @@ def test_settings_stay_off_the_main_panel(tab, cockpit):
         for row in tab._settings_rows:
             assert not row[0].winfo_ismapped(), \
                 f"{row[2]} is on the panel for {code}"
+
+
+# --- the click path must be handed a BOUNDED CROP, and the pad floor must not
+# --- scale with the frame it is measured on -------------------------------
+#
+# Both guards below are about the same mistake: passing a whole 129 MP map to
+# something whose parameters are relative to the array it is given.
+#
+# `detect_contact_pads` gates on `min_area_frac * rows * cols`. On a click window
+# that floor is ~7.8k px; on a full-res 11377x11377 map it balloons to ~518k px,
+# while a real ~150 um pad is only ~100k px — so EVERY pad was dropped and every
+# route failed with "no contact pads detected". Measured on 4.bmp: 0 pads
+# frame-wide vs 389 through `detect_pads_in_region`, whose whole purpose is to
+# renormalise that floor to an absolute reference. Pads are frame-wide BY DESIGN
+# (detect-once, reuse); the fix is the floor, not the extent.
+#
+# The pickers are click-local (v1 grows a box under the click; v2 takes its
+# tolerance from the local contrast against a ring at r=80..200 px), so cropping
+# does not change WHICH triangle is found — it bounds the work: v2 spent ~2.3 s
+# and ~1 GB per click on whole-frame morphology it only reads next to the click.
+
+
+def _pad_frame(n=3000, pad=150, bg=0.2):
+    """A frame big enough that the relative pad-area floor bites: 0.004*n*n =
+    36k px demanded of a 22.5k px pad. Pads sit clear of the border, since a pad
+    clipped by the box edge is unroutable and correctly dropped."""
+    img = np.full((n, n), bg, float)
+    for y in (700, 1300, 1900):
+        for x in (700, 1300, 1900):
+            img[y:y + pad, x:x + pad] = 1.0
+    return (img * 255).astype(np.uint8)
+
+
+def test_pad_floor_does_not_scale_with_the_frame(tab, monkeypatch):
+    """Frame-wide pad detection must still find real pads.
+
+    Pre-fix this returned 0 pads on any full-res map, which is not a subtle
+    quality drop — it is every route failing.
+    """
+    monkeypatch.setitem(tab._mods, "pick_triangle", lambda *a, **k: None)
+    tab._padthresh.set("0.80")
+    img = _pad_frame()
+    res = tab._compute_rich(img, 1500, 1500, "fet2", "v1", tab._read_params())
+    assert len(res.pads) == 9, \
+        f"expected the 9 planted pads, got {len(res.pads)} (relative floor?)"
+
+
+def test_click_picker_gets_a_bounded_crop(tab, monkeypatch):
+    """v1/v2 must see a native-res crop around the click, never the whole frame."""
+    # tolerate the constant being absent so this fails on the BEHAVIOUR (the
+    # picker being handed the whole frame), not on a missing symbol
+    from beamxplorer.gui.tabs import autodraw_tab as _t
+    _CLICK_WIN = getattr(_t, "_CLICK_WIN", 700)
+    seen = {}
+
+    def spy(arr, click):
+        seen["shape"] = tuple(arr.shape)
+        seen["click"] = tuple(click)
+        return None
+
+    img = _pad_frame()
+    for key, method in (("pick_triangle", "v1"),
+                        ("pick_triangle_by_click_v2", "v2")):
+        seen.clear()
+        monkeypatch.setitem(tab._mods, key, spy)
+        tab._compute_rich(img, 1500, 1500, "fet2", method, tab._read_params())
+        assert seen, f"{method}: picker was never called"
+        h, w = seen["shape"]
+        assert (h, w) != img.shape[:2], \
+            f"{method}: picker got the WHOLE {img.shape[1]}x{img.shape[0]} frame"
+        assert h <= 2 * _CLICK_WIN and w <= 2 * _CLICK_WIN, \
+            f"{method}: crop {w}x{h} exceeds the {2 * _CLICK_WIN} px window"
+        # the click must be re-expressed in crop coords, or the picker fits at
+        # the wrong place inside a correctly-sized crop
+        assert seen["click"] == (_CLICK_WIN, _CLICK_WIN), \
+            f"{method}: click {seen['click']} is not crop-local"
+
+
+def test_click_pick_rebases_vertices_to_the_full_frame(tab, monkeypatch):
+    """Cropping without rebasing would silently place every device at the wrong
+    spot on the wafer — the crop origin must be added back."""
+    from beamxplorer.gui.tabs import autodraw_tab as _t
+    _CLICK_WIN = getattr(_t, "_CLICK_WIN", 700)
+    local = np.array([[10.0, 10.0], [20.0, 10.0], [15.0, 20.0]])
+    img_d = np.zeros((3000, 3000))
+
+    v = tab._click_pick(lambda arr, click: local, img_d, 1500, 1500)
+    assert np.allclose(v, local + [1500 - _CLICK_WIN, 1500 - _CLICK_WIN])
+
+    # clamped at the border: origin is 0, so the vertices come back unshifted
+    v = tab._click_pick(lambda arr, click: local, img_d, 10, 10)
+    assert np.allclose(v, local)
+
+    assert tab._click_pick(lambda arr, click: None, img_d, 1500, 1500) is None

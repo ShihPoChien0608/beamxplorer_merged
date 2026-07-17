@@ -100,7 +100,7 @@ def _try_import_autodraw():
         from beamxplorer.electrodes import pipeline, pads
         from beamxplorer.electrodes import generate as gen
         from beamxplorer.electrodes import _imageops as io
-        from beamxplorer.electrodes import (detect_contact_pads, pick_triangle,
+        from beamxplorer.electrodes import (pick_triangle,
                                             pick_triangle_by_click_v2)
         from beamxplorer.electrodes import recognizer
         from beamxplorer.electrodes import gdsexport
@@ -112,7 +112,12 @@ def _try_import_autodraw():
             "offset_polyline": offset_polyline, "gdsexport": gdsexport,
             "smartselect": smartselect,
             "pipeline": pipeline, "pads": pads, "gen": gen, "io": io,
-            "detect_contact_pads": detect_contact_pads,
+            # NOTE: no raw "detect_contact_pads" entry on purpose. Its min-area
+            # gate is RELATIVE to the array handed to it, so calling it on a
+            # full-res frame silently drops every pad (see _compute_rich). Pad
+            # detection goes through gen.detect_pads_in_region, which holds the
+            # floor absolute. The raw function is still reachable as
+            # _mods["pads"].detect_contact_pads for a genuinely small region.
             "pick_triangle": pick_triangle,
             "pick_triangle_by_click_v2": pick_triangle_by_click_v2,
             "recognizer": recognizer}
@@ -132,6 +137,14 @@ def _try_import_autodraw():
 # Canvas fits the frame into this width; taller frames scale to fit height too.
 _VIEW_W = 520
 _VIEW_H = 380
+
+# Half-width (px) of the native-res crop handed to a v1/v2 click picker, matching
+# auto_pattern's `gui_pick(win=700)` / `--win` default. The pickers are
+# click-LOCAL (v1 grows a box under the click; v2 takes its tolerance from the
+# local contrast against a ring at r=80..200 px around the click), so cropping is
+# quality-neutral -- it just stops v2 running whole-frame morphology it never
+# reads. See `_click_pick`.
+_CLICK_WIN = 700
 
 # The scene's objects grouped by kind, each with a colour + visibility toggle
 # (canvas) and a GDS layer assignment (export). Mirrors the bench's
@@ -760,6 +773,27 @@ class AutoDrawTab(Tab):
             except Exception:
                 self._cv2_flag = False
         return self._cv2_flag
+
+    def _click_pick(self, picker, img_d, ix, iy, win=_CLICK_WIN):
+        """Run a v1/v2 click picker on a native-res CROP around the click and
+        rebase its vertices to full-frame coords. Returns ``3x2`` or None.
+
+        Mirrors auto_pattern's `fit_or_toggle` (crop -> pick -> ``v + [x0, y0]``);
+        `_dl_triangle` already crops the same way (win=350). Both pickers are
+        click-local, so this does not change WHICH triangle is found -- it bounds
+        the work: on a full-res 129 MP map v2 spent ~2.3 s and ~1 GB per click
+        building whole-frame masks it only ever reads next to the click.
+        """
+        np = self._mods["np"]
+        h, w = img_d.shape[:2]
+        cx, cy = int(round(ix)), int(round(iy))
+        x0 = max(0, cx - win); x1 = min(w, cx + win)
+        y0 = max(0, cy - win); y1 = min(h, cy + win)
+        crop = np.ascontiguousarray(img_d[y0:y1, x0:x1])
+        v = picker(crop, (cx - x0, cy - y0))
+        if v is None:
+            return None
+        return np.asarray(v, float) + np.array([x0, y0], float)
 
     def _dl_triangle(self, img_u8, ix, iy):
         """OpenCV/GrabCut click -> (routing TRIANGLE, real material OUTLINE). Segments a flake MASK
@@ -2370,7 +2404,18 @@ class AutoDrawTab(Tab):
         io = self._mods["io"]
         gen = self._mods["gen"]
         img_u8, img_d = io.read_gray(img)
-        pads = self._mods["detect_contact_pads"](img_d, P["pad_thresh"])
+        src = gen._ArraySource(img_u8)
+        H, W = img_d.shape[:2]
+        # Pads stay FRAME-WIDE by design (detect-once, reuse: generate_electrode_polys
+        # filters them to a radius around the flake). But go through
+        # detect_pads_in_region, NOT the raw detect_contact_pads: the raw one gates on
+        # min_area = min_area_frac * rows * cols, which BALLOONS with the box handed to
+        # it -- on a full-res 11377x11377 map that is 0.004 * 129 MP = ~518k px, while a
+        # real ~150 um pad is only ~100k px, so EVERY pad was dropped and every route
+        # failed with "no contact pads". detect_pads_in_region renormalises the floor to
+        # an absolute ~1400px-window reference, so the same physical pad detects at any
+        # box size (and it drops pads clipped by the frame edge, which are unroutable).
+        pads = gen.detect_pads_in_region(src, 0, W, 0, H, pad_thresh=P["pad_thresh"])
         outline = None
         label = None
         conf = 0.0
@@ -2379,9 +2424,9 @@ class AutoDrawTab(Tab):
         elif method == "smart":
             v, outline, label, conf = self._smart_triangle(img_u8, ix, iy)
         elif method == "v2":
-            v = self._mods["pick_triangle_by_click_v2"](img_d, (ix, iy))
+            v = self._click_pick(self._mods["pick_triangle_by_click_v2"], img_d, ix, iy)
         else:
-            v = self._mods["pick_triangle"](img_d, (ix, iy))
+            v = self._click_pick(self._mods["pick_triangle"], img_d, ix, iy)
         if v is not None and outline is None:
             # v1/v2 hand back a triangle only — trace the real boundary so the
             # operator can see how well the routing proxy fits the material.
@@ -2395,7 +2440,7 @@ class AutoDrawTab(Tab):
                      if method == "smart" else
                      "No triangle found at that click — try again"))
         d = gen.generate_electrode_polys(
-            gen._ArraySource(img_u8), v, pattern=pattern, pads=pads,
+            src, v, pattern=pattern, pads=pads,
             obstacles=obstacles, device_pads=device_pads, force=force,
             pad_thresh=P["pad_thresh"], overhang_px=P["overhang_px"],
             wire_px=P["wire_px"], gap_px=P["gap_px"], wide_mult=P["wide_mult"],

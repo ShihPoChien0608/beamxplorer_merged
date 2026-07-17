@@ -81,14 +81,35 @@ def test_tail_is_safe_before_anything_is_logged(cfg):
 
 # ------------------------------------------------- the invisible one
 
+def _tk_root(tk):
+    """A Tk root, retrying a transient Tcl start-up failure.
+
+    Tk re-reads its theme scripts from disk for every new root, and under IO load
+    that read intermittently fails for a file that is plainly there. Retry.
+
+    Only a genuinely absent display may skip. Skipping on ANY exception is how a
+    guard quietly stops running while pytest still reports success — the same
+    reasoning as test_autodraw_tab's helper, and this test is the one that must
+    not silently disappear.
+    """
+    import time
+    last = None
+    for _ in range(4):
+        try:
+            return tk.Tk()
+        except Exception as e:                              # noqa: BLE001 — re-raised
+            last = e
+            if "display" in str(e).lower():
+                pytest.skip(f"no Tk display: {e}")
+            time.sleep(0.4)
+    raise last
+
+
 def test_a_crash_inside_a_tk_callback_is_captured(cfg):
     """THE reason this module exists. Without the hook Tk swallows this and
     prints to a stderr a windowed app does not have."""
     tk = pytest.importorskip("tkinter")
-    try:
-        root = tk.Tk()
-    except Exception as e:                                  # noqa: BLE001
-        pytest.skip(f"no Tk display: {e}")
+    root = _tk_root(tk)
     root.withdraw()
     try:
         errorlog.install(root)
