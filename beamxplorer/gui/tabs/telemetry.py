@@ -1,8 +1,13 @@
-"""Dashboard tab: connection controls, live telemetry, capabilities, safety.
+"""Telemetry panel: machine status chips, capabilities/license, safety, and
+the connection form.
 
-Reads the bridge's coalesced 5 Hz `state` events plus one-shot capability /
-license reads. No SDK calls happen here directly — everything routes through
-the bridge's worker lanes.
+Mounted by :mod:`beamxplorer.gui.tabs.control`. Reads the bridge's coalesced
+5 Hz `state` events plus one-shot capability / license reads. No SDK calls
+happen here directly — everything routes through the bridge's worker lanes.
+
+The position and fps readouts this panel used to carry are gone, not lost:
+they were a second rendering of what the motion panel's Position and the
+camera's fps chip already show, and the merge left one of each.
 """
 
 from __future__ import annotations
@@ -13,51 +18,28 @@ from tkinter import ttk
 
 from .. import theme as T
 from .. import widgets as W
-from ._base import Tab
+from ._base import Panel
 
 
-class DashboardTab(Tab):
-    def __init__(self, master, app):
-        super().__init__(master, app)
+class TelemetryPanel(Panel):
+    def __init__(self, host):
+        super().__init__(host)
         self._last_state_ts = 0.0
-
-        left = ttk.Frame(self, style="TFrame")
-        left.pack(side="left", fill="both", expand=True)
-        right = ttk.Frame(self, style="TFrame")
-        right.pack(side="left", fill="y", padx=(T.PAD_L, 0))
-
-        self._build_position(left)
-        self._build_status(left)
-        self._build_connection(right)
-        self._build_machine(right)
-        self._build_safety(right)
 
         self.listen("state", self._on_state)
         self.listen("connection", self._on_connection)
         self.listen("estop", lambda ev: self._flash_safe(True))
 
-        # stale watchdog: no state event within 3 s → grey the chips
+    def start_watchdog(self):
+        """Stale watchdog: no state event within 3 s -> grey the chips.
+        Started by the tab once the chips exist."""
         self._watchdog()
 
     # --------------------------------------------------------------- build
 
-    def _build_position(self, parent):
-        sec = W.Section(parent, "Live Position",
-                        "Stage coordinates, updated at 5 hz")
+    def build_status(self, parent):
+        sec = W.Section(parent, "Machine Status", compact=True)
         sec.pack(fill="x")
-        row = ttk.Frame(sec.body, style="Card.TFrame")
-        row.pack(fill="x")
-        self._pos = {}
-        for axis in ("x", "y", "z"):
-            mv = W.MonoValue(row, axis, "--", "µm", big=True)
-            mv.pack(side="left", padx=(0, T.PAD_XL))
-            self._pos[axis] = mv
-        self._fps = W.MonoValue(row, "camera", "--", "fps", big=True)
-        self._fps.pack(side="left")
-
-    def _build_status(self, parent):
-        sec = W.Section(parent, "Machine Status")
-        sec.pack(fill="x", pady=(T.PAD_L, 0))
         grid = ttk.Frame(sec.body, style="Card.TFrame")
         grid.pack(fill="x")
         self._chips = {}
@@ -66,25 +48,27 @@ class DashboardTab(Tab):
                  ("wavelength", "λ —"), ("wf", "WF —")]
         for i, (key, label) in enumerate(specs):
             chip = W.Chip(grid, text=label, color=T.MUTED)
-            chip.grid(row=i // 3, column=i % 3, sticky="w",
-                      padx=(0, T.PAD_XL), pady=T.PAD_S)
+            chip.grid(row=i // 2, column=i % 2, sticky="w",
+                      padx=(0, T.PAD_L), pady=T.PAD_S)
             self._chips[key] = chip
+        return sec
 
-    def _build_connection(self, parent):
-        sec = W.Section(parent, "Connection")
-        sec.pack(fill="x")
+    def build_connection(self, parent):
+        sec = W.Section(parent, "Connection", compact=True)
+        sec.pack(fill="x", pady=(T.PAD_L, 0))
         self._host = W.LabeledField(sec.body, "Host", initial=self.app.host,
-                                    width=14, mono=True)
+                                    width=13, mono=True, label_width=70)
         self._host.pack(fill="x")
         default_port = self.app.port or (
             5761 if self.app.transport == "ws" else 5760)
         self._port = W.LabeledField(sec.body, "Port",
-                                    initial=str(default_port), width=8)
+                                    initial=str(default_port), width=8,
+                                    label_width=70)
         self._port.pack(fill="x")
 
         trow = ttk.Frame(sec.body, style="Card.TFrame")
         trow.pack(fill="x", pady=(T.PAD_S, 0))
-        trow.columnconfigure(0, minsize=110)
+        trow.columnconfigure(0, minsize=70)
         ttk.Label(trow, text="Transport", style="Secondary.TLabel"
                   ).grid(row=0, column=0, sticky="w")
         self._transport = tk.StringVar(value=self.app.transport)
@@ -99,9 +83,10 @@ class DashboardTab(Tab):
                                        style="Accent.TButton",
                                        command=self._toggle)
         self._connect_btn.pack(side="left")
+        return sec
 
-    def _build_machine(self, parent):
-        sec = W.Section(parent, "Machine")
+    def build_machine(self, parent):
+        sec = W.Section(parent, "Machine", compact=True)
         sec.pack(fill="x", pady=(T.PAD_L, 0))
         self._machine_lines = {}
         for key, label in [("hwRev", "Revision"), ("license", "License"),
@@ -109,7 +94,7 @@ class DashboardTab(Tab):
                            ("expose", "Emission")]:
             row = ttk.Frame(sec.body, style="Card.TFrame")
             row.pack(fill="x", pady=1)
-            row.columnconfigure(0, minsize=100)
+            row.columnconfigure(0, minsize=75)
             ttk.Label(row, text=label, style="Secondary.TLabel"
                       ).grid(row=0, column=0, sticky="w")
             val = ttk.Label(row, text="—", style="Mono.TLabel")
@@ -121,27 +106,24 @@ class DashboardTab(Tab):
         # NOTHING can slice or expose, which is otherwise invisible here.
         self._wf_cur = None
         self._wf_max = None
+        return sec
 
-    def _build_safety(self, parent):
-        sec = W.Section(parent, "Safety")
+    def build_safety(self, parent):
+        sec = W.Section(parent, "Safety", compact=True)
         sec.pack(fill="x", pady=(T.PAD_L, 0))
         self._safe_chip = sec.add_chip("safe", "SAFE MODE OFF", T.GREEN)
         note = ttk.Label(
             sec.body,
-            text="STOP is always available on the Motion tab. The hardware "
+            text="STOP is always available above the view. The hardware "
                  "door interlock is the primary laser safety.",
-            style="Muted.TLabel", wraplength=240, justify="left")
+            style="Muted.TLabel", wraplength=200, justify="left")
         note.pack(anchor="w")
+        return sec
 
     # -------------------------------------------------------------- events
 
     def _on_state(self, st: dict):
         self._last_state_ts = time.time()
-        pos = st.get("pos", {})
-        for axis in ("x", "y", "z"):
-            self._pos[axis].set(_fmt_um(pos.get(axis)))
-        self._fps.set(_fmt_num(st.get("fps", 0), 1))
-
         self._set_chip("connected", st.get("connected"),
                        on="CONNECTED", off="OFFLINE")
         self._set_chip("homed", st.get("homed"), on="HOMED", off="NOT HOMED")
@@ -259,23 +241,4 @@ class DashboardTab(Tab):
             if time.time() - self._last_state_ts > 3.0:
                 for key in ("connected", "homed", "door", "exposing"):
                     self._chips[key].set(color=T.MUTED)
-        self.after(1000, self._watchdog)
-
-
-def _fmt_um(v):
-    if v is None:
-        return "--"
-    try:
-        f = float(v)
-    except (TypeError, ValueError):
-        return "--"
-    if f != f:            # NaN
-        return "--"
-    return f"{f:+.1f}"
-
-
-def _fmt_num(v, digits=1):
-    try:
-        return f"{float(v):.{digits}f}"
-    except (TypeError, ValueError):
-        return "--"
+        self.after_alive(1000, self._watchdog)

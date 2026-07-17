@@ -217,6 +217,15 @@ def apply_ttk_style(root) -> "object":
                     bordercolor=BORDER_SOFT, lightcolor=ORANGE,
                     darkcolor=ORANGE)
 
+    # Scrollbar (ScrollFrame rails) ---------------------------------------
+    # Chrome, not content: a neutral thumb that does not compete with the one
+    # orange. It only appears when a rail actually overflows.
+    style.configure("Brand.Vertical.TScrollbar",
+                    background=BORDER, troughcolor=BG, bordercolor=BG,
+                    arrowcolor=INK_SECONDARY, relief="flat", borderwidth=0)
+    style.map("Brand.Vertical.TScrollbar",
+              background=[("pressed", MUTED), ("active", MUTED)])
+
     # Scale (fallback only; the cockpit uses BrandSlider canvas control) ---
     style.configure("TScale", background=CARD, troughcolor=BORDER_SOFT)
 

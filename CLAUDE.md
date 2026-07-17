@@ -69,6 +69,16 @@ thing. auto_pattern's venv also runs the suite green, but it can never fail the 
 above), so a green run there proves less. **DO NOT delete `.venv`** (the user runs `run.bat`), and do
 not delete `beamxplorer.egg-info` either — it is what makes the editable install resolve.
 
+**Working in a git worktree: `import beamxplorer` can silently be the MAIN repo.** `.venv` lives in
+the main checkout and has this repo installed editable, so
+`site-packages/__editable__.beamxplorer-0.4.0.pth` puts a finder on `sys.meta_path` pointing at
+`Desktop\beamxplorer_merged`. That finder sits *after* `PathFinder`, so `sys.path[0]` normally wins
+— and `python -m pytest` from the worktree sets `sys.path[0]` to the cwd, which is why the suite
+does test the worktree. But `python C:\...\scratch\probe.py` sets `sys.path[0]` to the **script's**
+directory, the finder wins, and you measure the main repo's code while editing the worktree's, with
+no error. Pass `PYTHONPATH=<worktree>` for any script outside the tree, and print
+`beamxplorer.__file__` before believing a measurement.
+
 ```bash
 # tests (209 as of 2026-07-17)
 PYTHONIOENCODING=utf-8 ./.venv/Scripts/python.exe -m pytest tests/ -q
@@ -117,7 +127,10 @@ globals).
 
 - `beamxplorer/client.py`, `transport.py`, `types.py`, `errors.py` — API client, **dependency-free**.
   Keep it that way; `import beamxplorer` must not pull numpy/cv2/torch.
-- `beamxplorer/gui/` — the Tk cockpit. `tabs/autodraw_tab.py` is the AutoDraw workbench.
+- `beamxplorer/gui/` — the Tk cockpit. Four tabs: **CONTROL** (`tabs/control.py`, camera-centric
+  — merged from the old Dashboard/Motion/Camera on 2026-07-17, composing the `Panel` builders in
+  `tabs/camera.py`, `motion.py`, `telemetry.py`), QUEUE, AUTODRAW (`tabs/autodraw_tab.py`, the
+  workbench), CONSOLE.
 - `beamxplorer/electrodes/` — the engine (see below).
 - `beamxplorer/prefs.py` — per-user params/feedback. `beamxplorer/project.py` — `.adproj` save/load.
   `beamxplorer/errorlog.py` — the persistent on-disk error log (a failure used to reach the status
@@ -183,7 +196,27 @@ Signed off 2026-07-16. Each looks like a bug to a fresh reader; each is delibera
   `UnicodeEncodeError` (`µ` *is* in GBK). Keep stdout ASCII-ish; test with `PYTHONIOENCODING=gbk`.
 - **Headless Tk testing.** Drive a withdrawn root + `CockpitApp(..., autoconnect=False)`; call
   methods directly. **Never** `mainloop`; **never** trigger a `messagebox` — a real modal blocks
-  forever. Monkeypatch `messagebox.*` to no-ops first.
+  forever. Monkeypatch `messagebox.*` to no-ops first. Two things a *withdrawn* root cannot tell
+  you, because it never gets a ConfigureNotify: `winfo_ismapped()` is 0 for everything (ask
+  `winfo_manager()` instead — it is `""` exactly when not packed), and `geometry()` does not
+  propagate, so every unselected notebook page measures 1x1. `tests/test_gui_layout.py` maps its
+  root for that reason and is the only place that does.
+- **The cockpit must fit 980x680** (`app.py` `minsize`) **and 1080p.** Tk does not clip loudly: a
+  frame whose `reqheight` exceeds its allocation is simply cut off, no scrollbar, no error — a tab
+  can be a third off-screen and look perfect in a screenshot of the top two thirds. The guard is
+  `winfo_reqwidth/reqheight` vs `winfo_width/height` per tab in `tests/test_gui_layout.py`, which
+  carries a per-`(tab, size)` xfail register of known-overflowing tabs. **The CONTROL tab's budget
+  is tight (~908 of 928 px wide at the floor)**: widening a rail section steals from the camera and
+  fails that test. Rails (`widgets.ScrollFrame`) scroll vertically only and so request their
+  content's *width* — they can be too wide for the window, never silently narrow.
+- **CONTROL's safety strip is pinned, and that is load-bearing.** STOP / Abort / connection state /
+  position live in `control.py`'s strip, OUTSIDE both scrolling rails; at 980x680 the rails really
+  do overflow, so moving any of them into a rail makes a stop you have to scroll to find.
+  `tests/test_control_tab.py` fails if they land under a rail.
+- **Never `bind_all` in the cockpit.** WASD jogs the *stage* on CONTROL's camera canvas and pans the
+  *view* on the AutoDraw workbench; a global binding lets a keystroke aimed at one tab drive the
+  rig. Same for `<MouseWheel>` (AutoDraw zooms with it) — `ScrollFrame` binds the wheel per widget
+  across its own subtree only.
 - **A garbage fit that passes silently is the worst failure mode.** `detect_crosses` defaults to
   `polarity="dark"`, but this chip's fiducials are **bright** — it found 64 spurious peaks, and
   `fit_grid` then happily returned a 29×26 lattice with 24 px residual and no complaint. That would
