@@ -80,7 +80,7 @@ no error. Pass `PYTHONPATH=<worktree>` for any script outside the tree, and prin
 `beamxplorer.__file__` before believing a measurement.
 
 ```bash
-# tests (299 as of 2026-07-17)
+# tests (366 as of 2026-07-17, after merging the two-step/Control-tab/whole-map-scan lanes)
 PYTHONIOENCODING=utf-8 ./.venv/Scripts/python.exe -m pytest tests/ -q
 ```
 
