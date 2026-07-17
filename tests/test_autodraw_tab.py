@@ -108,6 +108,17 @@ def tab(cockpit):
     t._img_path = None
     t._view = [0.0, 0.0, 200.0, 200.0]
     t._pads = None
+    # the pick, the modes and the gate leak between tests too
+    t._last_click = None
+    t._last_tri = None
+    t._route_failed = False
+    t._route_meta = {}
+    t._draw = False
+    t._draw_pts = []
+    t._draw_var.set(False)
+    t._edit = False
+    t._edit_var.set(False)
+    t._update_gate()
     t._restore_layers([{k: lay[k] for k in ("key", "color", "visible",
                                             "gds_num")}
                        for lay in t._default_layers()])
@@ -662,3 +673,386 @@ def test_click_pick_rebases_vertices_to_the_full_frame(tab, monkeypatch):
     assert np.allclose(v, local)
 
     assert tab._click_pick(lambda arr, click: None, img_d, 1500, 1500) is None
+
+
+# ------------------------------------------------------------- the canvas keys
+#
+# The tab's operator is an occasional user who will not memorise a keymap, so a
+# key that is not written down anywhere permanent does not exist. The guards
+# below are about the *record* as much as the binding.
+
+def _texts(w, out=None):
+    """Every visible `text` in the tab's widget tree."""
+    out = [] if out is None else out
+    try:
+        t = w.cget("text")
+    except Exception:                               # canvases, frames, ...
+        t = None
+    if isinstance(t, str) and t:
+        out.append(t)
+    for c in w.winfo_children():
+        _texts(c, out)
+    return out
+
+
+def _canvas_texts(tab, tag=None):
+    items = tab.canvas.find_withtag(tag) if tag else tab.canvas.find_all()
+    return [tab.canvas.itemcget(i, "text") for i in items
+            if tab.canvas.type(i) == "text"]
+
+
+def test_g_over_the_canvas_does_what_the_generate_button_does(tab, monkeypatch):
+    """The hotkey the whole click->outline->Generate loop is built around."""
+    calls = []
+    monkeypatch.setattr(tab, "_reroute", lambda: calls.append(1))
+    assert "g" in [k for k, _l, _w in tab._canvas_keys()]
+    tab._fire_key("g")
+    assert calls == [1], "G must be the Generate button, not its own code path"
+
+
+def test_every_registered_key_is_really_bound_on_the_canvas(tab):
+    """The registry is only worth having if binding actually flows from it."""
+    for key, _lbl, _what in tab._canvas_keys():
+        for seq in tab._key_seqs(key):
+            assert tab.canvas.bind(seq), f"{seq} is registered but not bound"
+
+
+def test_the_key_list_is_written_down_somewhere_permanent(tab, cockpit):
+    """The canvas hint that used to document the keys is destroyed by the first
+    _render_view (`canvas.delete("all")`), so a key documented only there is
+    invisible in every state that matters."""
+    app, root = cockpit
+    tab._repaint()                                  # what wiped the old hint
+    root.update()
+
+    hints = [t for t in _texts(tab) if "WASD" in t]
+    assert hints, "no permanent record of the canvas keys anywhere on the tab"
+    assert any("G" in t for t in hints), "the G key is not written down"
+    assert not any("WASD" in t for t in _canvas_texts(tab)), \
+        "the key list is a canvas item again — the next repaint deletes it"
+
+
+def test_the_hint_lists_every_key_that_is_bound(tab):
+    """So a key cannot be added without the operator being told about it."""
+    txt = tab._keys_note.cget("text")
+    for _key, lbl, what in tab._canvas_keys():
+        assert lbl in txt and what in txt, f"{lbl} is bound but undocumented"
+
+
+def test_the_workbench_never_binds_a_key_globally():
+    """WASD pans the view here but MOVES THE STAGE on the camera tab. These keys
+    are canvas-scoped (focus is grabbed on <Enter>) on purpose: a global binding
+    would let a keystroke meant for this tab drive the rig.
+
+    An AST scan, not a substring one: the source explains this hazard in prose,
+    and a grep cannot tell the warning from the mistake.
+    """
+    import ast
+    from pathlib import Path
+    from beamxplorer.gui.tabs import autodraw_tab as ADT
+    tree = ast.parse(Path(ADT.__file__).read_text(encoding="utf-8"))
+    called = [n.func.attr for n in ast.walk(tree)
+              if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)]
+    assert "bind_all" not in called
+
+
+# ------------------------------------------------- the panel's workflow order
+
+def test_generate_is_dead_until_a_flake_is_picked(tab, cockpit):
+    """Generate needs a prior canvas click that nothing on the panel announced —
+    pressing it first only logged to the Console tab, so the panel looked inert
+    and the operator had no way to learn what it wanted."""
+    app, root = cockpit
+    tab._last_click = None
+    tab._update_gate()
+    root.update()
+    assert tab._gen_btn.instate(["disabled"])
+
+    tab._last_click = (10.0, 10.0)
+    tab._update_gate()
+    root.update()
+    assert not tab._gen_btn.instate(["disabled"])
+
+
+def test_the_panel_names_the_next_action_at_every_step(tab, cockpit):
+    app, root = cockpit
+    tab._img = None
+    tab._last_click = None
+    tab._update_gate()
+    assert "frame" in tab._step_note.cget("text").lower()
+
+    tab._img = np.zeros((200, 200), np.uint8)
+    tab._update_gate()
+    assert "click a flake" in tab._step_note.cget("text").lower()
+
+    tab._last_click = (10.0, 10.0)
+    tab._update_gate()
+    assert "generate" in tab._step_note.cget("text").lower()
+
+
+def test_force_is_offered_only_once_a_route_has_failed(tab, cockpit, monkeypatch):
+    """Force was explained ONLY in the failure message of the failure it exists
+    to work around, so before then it was an unlabelled button that ignores the
+    safety restrictions."""
+    app, root = cockpit
+    monkeypatch.setattr(tab, "_record_feedback", lambda *a, **k: None)
+    tab._last_click = (10.0, 10.0)
+    tab._update_gate()
+    root.update()
+    assert tab._force_btn.instate(["disabled"]), \
+        "Force means nothing before a route has failed"
+
+    tab._on_routed(SimpleNamespace(ok=False, pads=None, msg="no contact pads",
+                                   triangle=None))
+    root.update()
+    assert not tab._force_btn.instate(["disabled"]), \
+        "a failed route is exactly when Force becomes worth offering"
+    assert "force" in tab._step_note.cget("text").lower()
+
+    tab._on_routed(_device(tab)["res"])              # a success withdraws it
+    root.update()
+    assert tab._force_btn.instate(["disabled"])
+
+
+def test_a_new_frame_drops_the_pick(tab, cockpit):
+    """The pick belongs to the old frame. Keeping it would leave Generate live,
+    aimed at coordinates that now mean something else entirely."""
+    app, root = cockpit
+    tab._last_click = (10.0, 10.0)
+    tab._last_tri = np.array([[1.0, 1.0], [2.0, 1.0], [1.5, 2.0]])
+    tab._route_failed = True
+    tab._set_image(np.zeros((120, 120), np.uint8))
+    root.update()
+    assert tab._last_click is None and tab._last_tri is None
+    assert tab._gen_btn.instate(["disabled"])
+    assert tab._force_btn.instate(["disabled"])
+
+
+# ------------------------------------------------------- the manual draw tool
+
+def _draw(tab, *pts):
+    tab._draw_var.set(True)
+    tab._toggle_draw()
+    for p in pts:
+        tab._draw_add_point(*p)
+
+
+_TRI = ((60.0, 60.0), (90.0, 60.0), (75.0, 90.0))
+
+
+def test_three_clicks_in_draw_mode_route_the_operators_triangle(tab, monkeypatch):
+    """The point of the tool: when the detector cannot find the flake, the
+    operator outlines it and gets a device anyway."""
+    routed = []
+    monkeypatch.setattr(tab, "_do_route",
+                        lambda ix, iy, force=False, tri=None:
+                        routed.append((ix, iy, force, tri)))
+    _draw(tab, *_TRI[:2])
+    assert not routed, "must wait for all three corners"
+    assert tab._draw, "two corners in, still drawing"
+
+    tab._draw_add_point(*_TRI[2])
+    assert not tab._draw, "the third corner leaves draw mode"
+    assert routed, "the finished triangle was never routed"
+    ix, iy, force, tri = routed[0]
+    assert np.allclose(tri, _TRI), "the routed triangle is not the drawn one"
+    assert (ix, iy) == pytest.approx((75.0, 70.0)), "routed off its centroid"
+    assert force is False
+
+
+def test_generate_reuses_the_drawn_triangle_instead_of_re_picking(tab,
+                                                                  monkeypatch):
+    """A manual draw exists BECAUSE the detector could not find the flake.
+    Re-picking on Generate would throw the correction away and hand back the
+    failure the operator just worked around."""
+    seen = []
+    monkeypatch.setattr(tab, "_do_route",
+                        lambda ix, iy, force=False, tri=None: seen.append(tri))
+    _draw(tab, *_TRI)
+    seen.clear()
+
+    tab._reroute()                                  # the Generate button / G key
+    assert seen, "Generate did nothing after a manual draw"
+    assert seen[0] is not None, "Generate re-picked instead of using the draw"
+    assert np.allclose(seen[0], _TRI)
+
+    tab._force_route()                              # Force must keep it too
+    assert np.allclose(seen[-1], _TRI)
+
+    seen.clear()
+    tab._route(150.0, 150.0)                        # a fresh click elsewhere
+    assert seen == [None], "a bare click must let the detector pick again"
+
+
+def test_a_drawn_triangle_is_never_second_guessed_by_the_detector(tab,
+                                                                  monkeypatch):
+    called = []
+    for key in ("pick_triangle", "pick_triangle_by_click_v2"):
+        monkeypatch.setitem(tab._mods, key,
+                            lambda *a, **k: called.append(1))
+    tab._timeout.set("2")
+    tri = np.array([[1250.0, 1250.0], [1450.0, 1250.0], [1350.0, 1450.0]])
+    res = tab._compute_rich(_pad_frame(), 1350, 1350, "fet2", "v2",
+                            tab._read_params(), tri=tri)
+    tab._timeout.set("10")
+    assert not called, "the operator's own triangle was handed to a picker"
+    assert np.allclose(res.triangle, tri)
+    assert res.outline is None, \
+        "a traced boundary can only contradict what the operator just drew"
+
+
+def test_draw_mode_is_visible_on_the_canvas(tab, cockpit):
+    """This mode changes what a click DOES, so it has to be visible on the thing
+    whose behaviour changed — not only on a checkbox across the window."""
+    app, root = cockpit
+    tab._repaint()
+    root.update()
+    assert not tab.canvas.find_withtag("drawui")
+
+    tab._draw_var.set(True)
+    tab._toggle_draw()
+    root.update()
+    assert tab.canvas.find_withtag("drawui"), "draw mode is invisible"
+    assert any("corner 1 of 3" in t for t in _canvas_texts(tab, "drawui"))
+
+    tab._draw_add_point(*_TRI[0])
+    root.update()
+    assert any("corner 2 of 3" in t for t in _canvas_texts(tab, "drawui")), \
+        "no progress shown after the first corner"
+    assert "corner 2 of 3" in tab._step_note.cget("text")
+
+
+def test_the_draw_overlay_is_not_counted_as_device_metal(tab, cockpit):
+    """It is UI chrome. Tagging it "ov" would fold it into the layer accounting
+    that test_every_layer_draws_its_own_objects checks."""
+    app, root = cockpit
+    for lay in tab._layers:
+        lay["visible"] = False
+    _draw(tab, *_TRI[:1])
+    root.update()
+    assert tab.canvas.find_withtag("drawui")
+    assert not tab.canvas.find_withtag("ov")
+    for lay in tab._layers:
+        lay["visible"] = True
+
+
+def test_escape_cancels_the_draw(tab, cockpit):
+    app, root = cockpit
+    _draw(tab, *_TRI[:1])
+    assert tab._draw_pts
+    tab._fire_key("Escape")                         # Esc over the canvas
+    assert not tab._draw and not tab._draw_pts
+    assert not tab._draw_var.get(), "the checkbox must clear with the mode"
+    root.update()
+    assert not tab.canvas.find_withtag("drawui")
+
+
+def test_a_second_toggle_click_cancels_the_draw(tab):
+    _draw(tab, *_TRI[:1])
+    tab._draw_var.set(False)                        # the operator un-ticks it
+    tab._toggle_draw()
+    assert not tab._draw and not tab._draw_pts
+
+
+def test_escape_outside_draw_mode_does_nothing(tab):
+    """A key whose meaning depends on invisible state is worse than no key."""
+    tab._fire_key("Escape")
+    assert not tab._draw
+
+
+def test_draw_and_edit_cannot_both_be_on(tab):
+    """Both redefine the left click; together the click has no defined meaning."""
+    tab._edit_var.set(True)
+    tab._toggle_edit()
+    tab._draw_var.set(True)
+    tab._toggle_draw()
+    assert tab._draw and not tab._edit and not tab._edit_var.get()
+
+    tab._edit_var.set(True)
+    tab._toggle_edit()
+    assert tab._edit and not tab._draw and not tab._draw_var.get()
+    tab._edit_var.set(False)
+    tab._toggle_edit()
+
+
+def test_corners_in_a_line_are_refused(tab, monkeypatch):
+    """A zero-area triangle is not a flake, and it would hand the router a proxy
+    with no interior to anchor contacts in."""
+    routed = []
+    monkeypatch.setattr(tab, "_do_route", lambda *a, **k: routed.append(1))
+    _draw(tab, (10.0, 10.0), (20.0, 20.0), (30.0, 30.0))
+    assert not routed, "a degenerate triangle reached the router"
+    assert tab._draw, "stay in draw mode so the corners can be re-placed"
+    assert tab._draw_pts == []
+
+
+def test_the_legacy_pattern_refuses_a_drawn_triangle_rather_than_faking_it(
+        tab, monkeypatch):
+    """pipeline.autodraw_electrodes picks its own triangle and has no override,
+    so the classic 3-term T cannot honour a drawn one. Routing the detector's
+    triangle and passing it off as the operator's would be a silent lie."""
+    ran = []
+    monkeypatch.setattr(tab.bridge, "run_compute",
+                        lambda *a, **k: ran.append(1))
+    _set_pattern(tab, "3term")
+    tab._do_route(75.0, 70.0, tri=np.array(_TRI))
+    assert not ran, "the legacy path silently ignored the drawn triangle"
+    _set_pattern(tab, "fet2")
+
+
+# ---------------------------------------- provenance of an operator-drawn shape
+#
+# Nothing consumes this yet. It is recorded now because it cannot be recovered
+# from the geometry afterwards: a later pass wants manual draws as training
+# labels, and by then the fact that a human drew this one is simply gone.
+
+def test_a_drawn_device_is_marked_as_operator_drawn(tab, monkeypatch):
+    from beamxplorer.gui.tabs import autodraw_tab as ADT
+    monkeypatch.setattr(ADT.prefs, "record_feedback", lambda *a, **k: None)
+    tab._route_meta = {"eparams": {}, "epattern": "fet2", "forced": False,
+                       "drawn": True}
+    tab._on_routed(_device(tab)["res"])
+    assert tab._devices[-1]["drawn"] is True
+
+    tab._route_meta = {"eparams": {}, "epattern": "fet2", "forced": False,
+                       "drawn": False}
+    tab._on_routed(_device(tab)["res"])
+    assert tab._devices[-1]["drawn"] is False, "a picked device is not drawn"
+
+
+def test_the_operator_drawn_flag_survives_save_and_load(tab, cockpit,
+                                                        monkeypatch, tmp_path):
+    import json
+    app, root = cockpit
+    p = tmp_path / "d.adproj"
+    _no_dialogs(tab, monkeypatch, p)
+    _place(tab, edited=False)["drawn"] = True
+    tab._save_project()
+    _pump(root, lambda: tab._proj_path is not None, what="save")
+
+    raw = json.loads(p.read_text(encoding="utf-8"))
+    assert raw["devices"][0]["elec_drawn"] is True, \
+        "the .adproj dropped the provenance"
+
+    tab._devices = []
+    tab._load_project()
+    _pump(root, lambda: len(tab._devices) == 1, what="load")
+    assert tab._devices[0]["drawn"] is True
+
+
+def test_the_feedback_log_records_that_the_shape_was_drawn(tab, monkeypatch):
+    """In `context`, not as a new `kind`: kind is a documented enum and
+    suggest_from_feedback learns from the accept/adjust events — a drawn device
+    IS accepted, so a 'draw' kind would drop it out of the very thing it feeds."""
+    from beamxplorer.gui.tabs import autodraw_tab as ADT
+    events = []
+    monkeypatch.setattr(ADT.prefs, "record_feedback",
+                        lambda kind, pattern, params, **k:
+                        events.append((kind, k.get("context"))))
+    dev = _device(tab)
+    dev["drawn"] = True
+    tab._record_feedback("accept", dev)
+    assert events, "nothing was logged"
+    kind, ctx = events[0]
+    assert kind == "accept", "a drawn device is still an accepted one"
+    assert ctx["drawn"] is True

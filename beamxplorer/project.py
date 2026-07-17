@@ -133,8 +133,8 @@ def build(*, image, scale, params, pattern, devices, grid=None, extra=None):
     """Assemble a project dict.
 
     ``devices`` is a list of ``{"triangle", "outline", "geom", "eparams",
-    "epattern", "forced", "edited"}``. Geometry is stored verbatim so the load
-    path can redraw it without touching the router.
+    "epattern", "forced", "edited", "drawn"}``. Geometry is stored verbatim so
+    the load path can redraw it without touching the router.
     """
     out = {
         "format": FORMAT, "version": VERSION,
@@ -159,6 +159,11 @@ def build(*, image, scale, params, pattern, devices, grid=None, extra=None):
             "epattern": d.get("epattern"),
             "elec_forced": bool(d.get("forced")),
             "elec_edited": bool(d.get("edited")),
+            # This device's triangle was DRAWN by the operator, not detected.
+            # Provenance only — nothing reads it yet, but it cannot be
+            # recovered from the geometry afterwards, so it is written now.
+            # Additive and defaults False, so older projects load unchanged.
+            "elec_drawn": bool(d.get("drawn")),
             "geom": jsonify(d.get("geom") or {}),
             "centre_px": list(centre) if centre else None,
             "site": site_of(centre, grid) if centre else None,

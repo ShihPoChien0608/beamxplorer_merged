@@ -146,6 +146,11 @@ _VIEW_H = 380
 # reads. See `_click_pick`.
 _CLICK_WIN = 700
 
+# Smallest manual triangle (px^2) the draw tool will accept. Three corners in a
+# line have ~0 area and are not a flake; a degenerate triangle would also hand
+# the router a proxy with no interior to anchor contacts in.
+_MIN_DRAW_AREA_PX = 1.0
+
 # An outline bigger than this multiple of the picked triangle is a leaked fill,
 # not the flake. Generous on purpose: a real triangle inscribes its flake, so an
 # honest outline is only modestly larger (a concave or notched flake can exceed
@@ -289,7 +294,9 @@ class AutoDrawTab(Tab):
         self._pan = None            # drag-pan record (see _on_press)
         self._edit = False          # "Edit routes" mode: drag electrode vertices
         self._edrag = None          # active vertex-drag {poly, ci, m}
-        self._route_meta = {}       # params/pattern/force of the in-flight route
+        self._draw = False          # "Draw triangle" mode: clicks place corners
+        self._draw_pts = []         # corners placed so far (0-2)
+        self._route_meta = {}       # params/pattern/force/drawn of the in-flight route
         self._touchpad = False      # laptop touchpad navigation mode
         self._img_path = None       # source image path (saved into a project)
         self._proj_path = None      # the .adproj this session was loaded from
@@ -298,7 +305,14 @@ class AutoDrawTab(Tab):
         # invalidated, whenever the frame changes, so a recycled id() in the key
         # can never alias a stale frame's pads onto a new one.
         self._pads_cache = None
+        # The current PICK — what Generate / G act on. `_last_click` is where the
+        # operator clicked; `_last_tri` is set only when they drew the triangle
+        # themselves, and then it overrides the detector on every re-route (a
+        # re-pick would throw the correction away, which is the whole point of
+        # having drawn it).
         self._last_click = None
+        self._last_tri = None
+        self._route_failed = False  # the last route failed -> Force is worth offering
         self._result = None         # the most-recently routed device (for status)
         self._devices = []          # ALL routed devices: {res, obst, padc}
         self._design_polys_px = None
@@ -325,6 +339,7 @@ class AutoDrawTab(Tab):
         self._build_params(right)
         self._build_layers(right)
         self._build_runstrip(right)
+        self._update_gate()         # panel starts at step 1, not falsely live
 
         # First run: create this user's prefs seeded from the shared admin
         # defaults, then load the params for the current pattern
@@ -346,11 +361,14 @@ class AutoDrawTab(Tab):
         self.canvas = tk.Canvas(wrap, bg=T.GRAPHITE, highlightthickness=0,
                                 bd=0, width=_VIEW_W, height=_VIEW_H)
         self.canvas.pack(fill="both", expand=True)
+        # Empty-state prompt ONLY. It is a canvas item, so the first
+        # _render_view's `canvas.delete("all")` destroys it — which is fine for
+        # "open an image" (by then you have) but makes it the wrong place to
+        # document the keys. Those live in the permanent label below instead.
         self._hint = self.canvas.create_text(
             10, 10, anchor="nw", fill=T.ON_DARK_MUTED,
             font=T.font("mono", T.FS_SM),
-            text="Grab from camera or open an image, then click a flake.\n"
-                 "Drag / WASD / arrows to pan · wheel to zoom · F to fit.")
+            text="Grab from camera or open an image, then click a flake.")
         c = self.canvas
         # left button = click-to-route OR drag-pan (disambiguated by movement);
         # middle button = always pan; wheel = zoom on cursor; WASD/arrows = pan.
@@ -372,7 +390,11 @@ class AutoDrawTab(Tab):
                             "s": (0, 0.2), "Down": (0, 0.2)}.items():
             key = f"<Key-{seq}>" if len(seq) == 1 else f"<{seq}>"
             c.bind(key, lambda e, x=a, y=b: self._pan_key(x, y))
-        c.bind("<Key-f>", lambda e: (self._fit_view(), self._repaint()))
+        for key, _lbl, _what in self._canvas_keys():
+            for seq in self._key_seqs(key):
+                # Route through _fire_key rather than capturing the action here,
+                # so the registry below is the ONE place a key's meaning lives.
+                c.bind(seq, lambda e, k=key: self._fire_key(k), add="+")
         c.bind("<Configure>", lambda e: self._img is not None and self._repaint())
         nav = ttk.Frame(sec.body, style="Card.TFrame")
         nav.pack(fill="x", pady=(T.PAD_S, 0))
@@ -382,6 +404,67 @@ class AutoDrawTab(Tab):
                         text="Touchpad mode — two-finger scroll pans · Shift "
                              "scroll = horizontal · Ctrl scroll / pinch = zoom"
                         ).pack(side="left")
+        # The PERMANENT record of the keys. It has to be a widget, not canvas
+        # text: see _hint above. Mirrors camera.py's "WASD / arrow keys move the
+        # stage" note, which is the pattern that survives a redraw.
+        self._keys_note = ttk.Label(sec.body, text=self._key_hint_text(),
+                                    style="Muted.TLabel", wraplength=_VIEW_W,
+                                    justify="left")
+        self._keys_note.pack(anchor="w", pady=(T.PAD_S, 0))
+
+    # ------------------------------------------------------------ canvas keys
+    #
+    # Ported from auto_pattern's HOTKEYS registry (recognize.py), which exists so
+    # a key cannot be added without also being documented. Same idea, smaller
+    # scope: every ACTION key on the workbench canvas is listed here once, and
+    # _build_canvas binds from this list while _key_hint_text renders it into the
+    # note under the canvas.
+    #
+    # Bound on the CANVAS, never with bind_all. The canvas grabs focus on
+    # <Enter>, and these letters mean something else elsewhere in the cockpit —
+    # WASD pans here but MOVES THE STAGE on the camera tab. A global binding
+    # would let a keystroke aimed at this tab drive the rig.
+
+    def _canvas_keys(self):
+        """``(key, label, what it does)`` for every action key on the canvas.
+
+        Built fresh per call; ``_fire_key`` resolves the action by key, so this
+        list is the single source of truth for both the binding and the hint.
+        """
+        return [
+            ("g", "G", "generate on the last pick"),
+            ("f", "F", "fit the view"),
+            ("Escape", "Esc", "cancel drawing"),
+        ]
+
+    def _key_action(self, key):
+        return {"g": self._reroute,
+                "f": self._fit_and_repaint,
+                "Escape": self._cancel_draw}.get(key)
+
+    def _fire_key(self, key):
+        fn = self._key_action(key)
+        if fn is not None:
+            fn()
+
+    @staticmethod
+    def _key_seqs(key):
+        """Tk sequences for a registry key — both cases for a bare letter, so a
+        stray Caps Lock does not make the key look broken."""
+        if len(key) == 1:
+            return [f"<Key-{key.lower()}>", f"<Key-{key.upper()}>"]
+        return [f"<{key}>"]
+
+    def _key_hint_text(self):
+        keys = " · ".join(f"{lbl} {what}"
+                          for _k, lbl, what in self._canvas_keys())
+        return f"Keys over the view:  {keys} · WASD / arrows pan"
+
+    def _fit_and_repaint(self):
+        if self._img is None:
+            return
+        self._fit_view()
+        self._repaint()
 
     def _build_source(self, parent):
         sec = W.Section(parent, "Frame Source")
@@ -724,20 +807,38 @@ class AutoDrawTab(Tab):
         ttk.Button(self._method_row, text="Settings…", style="Ghost.TButton",
                    command=self._settings_dialog
                    ).grid(row=0, column=2, sticky="w", padx=(T.PAD, 0))
+        # Generate and Force are GATED, on the Run Strip's principle: a step that
+        # cannot work yet is disabled, and a note names the next real action.
+        # Both need a prior canvas click, which nothing on the panel announced —
+        # pressing Generate first only logged "Click a flake first" to the
+        # Console tab, so the panel looked inert. Force goes further: it is
+        # meaningless until a route has actually failed, and until now it was
+        # explained only in the failure message of the failure it prevents.
         brow = ttk.Frame(body, style="Card.TFrame")
         brow.pack(anchor="w", pady=(T.PAD, 0))
-        ttk.Button(brow, text="Generate", style="Accent.TButton",
-                   command=self._reroute).pack(side="left")
-        ttk.Button(brow, text="Force", style="Ghost.TButton",
-                   command=self._force_route).pack(side="left", padx=(T.PAD, 0))
+        self._gen_btn = ttk.Button(brow, text="Generate", style="Accent.TButton",
+                                   command=self._reroute)
+        self._gen_btn.pack(side="left")
+        self._force_btn = ttk.Button(brow, text="Force", style="Ghost.TButton",
+                                     command=self._force_route)
+        self._force_btn.pack(side="left", padx=(T.PAD, 0))
         ttk.Button(brow, text="Clear all", style="Ghost.TButton",
                    command=self._clear_devices).pack(side="left", padx=(T.PAD, 0))
+        self._step_note = ttk.Label(body, text="", style="Muted.TLabel",
+                                    wraplength=210, justify="left")
+        self._step_note.pack(anchor="w", pady=(T.PAD_S, 0))
         brow2 = ttk.Frame(body, style="Card.TFrame")
         brow2.pack(anchor="w", pady=(T.PAD_S, 0))
         self._edit_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(brow2, text="Edit routes (drag vertices)",
                         variable=self._edit_var, style="TCheckbutton",
                         command=self._toggle_edit).pack(side="left")
+        brow2b = ttk.Frame(body, style="Card.TFrame")
+        brow2b.pack(anchor="w", pady=(T.PAD_S, 0))
+        self._draw_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(brow2b, text="Draw triangle (3 clicks)",
+                        variable=self._draw_var, style="TCheckbutton",
+                        command=self._toggle_draw).pack(side="left")
         brow3 = ttk.Frame(body, style="Card.TFrame")
         brow3.pack(anchor="w", pady=(T.PAD_S, 0))
         ttk.Button(brow3, text="Save my defaults", style="Ghost.TButton",
@@ -754,6 +855,41 @@ class AutoDrawTab(Tab):
                    command=self._load_project).pack(side="left", padx=(T.PAD, 0))
 
         self._apply_pattern_visibility()
+
+    def _update_gate(self):
+        """Reflect the workbench sequence on the panel: frame -> click a flake
+        -> Generate. ONE place answers "what do I do now", so the note and the
+        button states can never disagree with each other."""
+        picked = self._last_click is not None
+        if self._draw:
+            note = (f"Drawing a triangle: click corner {len(self._draw_pts) + 1}"
+                    " of 3. Esc cancels.")
+            colour = T.AMBER
+        elif self._img is None:
+            note = "Step 1 of 3 — grab or open a frame."
+            colour = T.MUTED
+        elif not picked:
+            note = ("Step 2 of 3 — click a flake on the view. It routes on the "
+                    "click; Generate then re-routes it with these settings.")
+            colour = T.MUTED
+        elif self._route_failed:
+            note = ("Route failed. Force ignores the routing restrictions — "
+                    "then tick 'Edit routes' to correct it by hand.")
+            colour = T.AMBER
+        else:
+            # "re-runs the last pick", NOT "re-routes": Generate replays the
+            # pick through _route, so on a flake that already has a device the
+            # first press removes it exactly as clicking it again would. That
+            # is pre-existing behaviour (Force, by contrast, calls _do_route and
+            # never toggles) — the note describes what the button does, rather
+            # than promising what its name implies.
+            note = ("Step 3 of 3 — Generate (or G over the view) re-runs the "
+                    "last pick, exactly like clicking that spot again.")
+            colour = T.MUTED
+        self._step_note.configure(text=note, foreground=colour)
+        self._gen_btn.state(["!disabled"] if picked else ["disabled"])
+        self._force_btn.state(["!disabled"] if self._route_failed
+                              else ["disabled"])
 
     def _on_pattern_change(self, event=None):
         self._apply_pattern_visibility()
@@ -1216,10 +1352,16 @@ class AutoDrawTab(Tab):
         self._devices = []          # a new frame clears all routed devices
         self._design_polys_px = None
         self._pan = None
+        # The pick belongs to the OLD frame. Keeping it would leave Generate
+        # live, pointing at coordinates that now mean something else entirely.
+        self._last_click = None
+        self._last_tri = None
+        self._route_failed = False
         h, w = img.shape[:2]
         self._fit_view()
         self._repaint()
         self._reset_runstrip()
+        self._update_gate()
         self._set_status(f"{w}×{h} px — click a flake", T.INK_SECONDARY)
         if from_file:
             self._upp_prov.configure(text="manual — verify", foreground=T.AMBER)
@@ -1295,6 +1437,8 @@ class AutoDrawTab(Tab):
             self._draw_overlays(dev["res"])
         if self._edit:                      # draggable route-vertex handles
             self._draw_edit_handles()
+        if self._draw:                      # the mode banner + placed corners
+            self._draw_overlay()
 
     def _set_status(self, text: str, color=T.MUTED):
         self._status_chip.set(text=text, color=color)
@@ -1345,7 +1489,7 @@ class AutoDrawTab(Tab):
                 dev["edited"] = True
             self._edrag = None
             self._design_polys_px = self._all_design_polys()
-            self._record_feedback("adjust")
+            self._record_feedback("adjust", dev)
             self._set_status("Route edited — drag more, or Load Design", T.GREEN)
             return
         pan = self._pan
@@ -1354,9 +1498,11 @@ class AutoDrawTab(Tab):
             return
         if self._edit:                      # in edit mode a plain click never routes
             return
-        if not pan["moved"] and not pan["mid"]:     # a click, not a drag -> route
+        if not pan["moved"] and not pan["mid"]:     # a click, not a drag
             ix, iy = self._canvas_to_img(event.x, event.y)
-            self._last_click = (ix, iy)
+            if self._draw:                  # draw mode: clicks place corners
+                self._draw_add_point(ix, iy)
+                return
             self._route(ix, iy)
 
     def _on_wheel(self, event):
@@ -1408,10 +1554,17 @@ class AutoDrawTab(Tab):
         self._repaint()
 
     def _reroute(self):
+        # Reachable with nothing picked via the G key, which does not know the
+        # button is disabled — so say it on the status chip, where the operator
+        # is looking, and not only in the Console tab.
         if self._last_click is None:
+            self._set_status("Click a flake on the view first", T.AMBER)
             self.bridge.log("Click a flake first", "warn")
             return
-        self._route(*self._last_click)
+        # `tri` carries a drawn triangle back through, so re-routing a manual
+        # pick keeps the operator's shape instead of re-running the detector
+        # that could not find it in the first place.
+        self._route(*self._last_click, tri=self._last_tri)
 
     @staticmethod
     def _opt_float(field):
@@ -1624,11 +1777,20 @@ class AutoDrawTab(Tab):
         self._set_status(f"Applied learned '{pat}' defaults (median of your "
                          "kept devices)", T.GREEN)
 
-    def _record_feedback(self, kind):
+    def _record_feedback(self, kind, dev=None):
         """Log one feedback event with CONTEXT (what makes the choice
-        conditional), so a later training step can learn per-context."""
+        conditional), so a later training step can learn per-context.
+
+        An operator-drawn shape rides in ``context``, not as a new ``kind``:
+        ``kind`` is a documented enum {accept, adjust, force, reject} and
+        ``suggest_from_feedback`` learns from the accept/adjust ones — a drawn
+        device IS accepted, so inventing a 'draw' kind would silently drop it
+        out of the very thing the log feeds.
+        """
         try:
             ctx = {"method": self._method.get()}
+            ctx["drawn"] = bool(dev.get("drawn") if dev is not None
+                                else self._route_meta.get("drawn"))
             res = self._result
             tri = getattr(res, "triangle", None) if res is not None else None
             if tri is not None:
@@ -1747,7 +1909,15 @@ class AutoDrawTab(Tab):
                    command=dlg.destroy).pack(side="left", padx=(T.PAD, 0))
         ent.bind("<Return>", _apply)
 
-    def _route(self, ix, iy):
+    def _route(self, ix, iy, tri=None):
+        """The operator picked at (ix, iy). ``tri`` is their OWN triangle when
+        they drew it by hand, and then the detector is skipped entirely.
+
+        Recording the pick here (rather than in the click handler) means every
+        route path leaves one behind, so Generate / G always know what to act on.
+        """
+        self._last_click = (ix, iy)
+        self._last_tri = tri            # a bare click means "detector, you pick"
         # Click inside an already-routed flake -> remove that device (toggle off).
         for i, dev in enumerate(self._devices):
             if _pt_in_tri((ix, iy), getattr(dev["res"], "triangle", None)):
@@ -1760,19 +1930,35 @@ class AutoDrawTab(Tab):
                 self._repaint(); self._reset_runstrip()
                 self._set_status(
                     f"Removed device — {len(self._devices)} left", T.INK_SECONDARY)
+                self._update_gate()
                 return
-        self._do_route(ix, iy, force=False)
+        self._do_route(ix, iy, force=False, tri=tri)
 
     def _force_route(self):
         """Re-route the last click IGNORING restrictions (lead overlap / parallel
         pad-share / not-enough-outward). The generator returns a set even if it
         breaks a rule; the user then hand-corrects it by dragging vertices."""
         if self._last_click is None:
+            self._set_status("Click a flake on the view first", T.AMBER)
             self.bridge.log("Click a flake first", "warn")
             return
-        self._do_route(self._last_click[0], self._last_click[1], force=True)
+        self._do_route(self._last_click[0], self._last_click[1], force=True,
+                       tri=self._last_tri)
 
-    def _do_route(self, ix, iy, force=False):
+    def _do_route(self, ix, iy, force=False, tri=None):
+        if tri is not None and self._pattern_code() not in self._rich:
+            # The legacy 3-term T routes from a CLICK: pipeline.autodraw_electrodes
+            # picks its own triangle and has no override. Say so, rather than
+            # route the detector's triangle and pass it off as the operator's.
+            # The drawn triangle is kept, so switching pattern + Generate works.
+            self._set_status("'3-term T (classic)' cannot route a drawn "
+                             "triangle — pick another pattern, then Generate",
+                             T.AMBER)
+            self.bridge.log("The legacy 3-term T path picks its own triangle, "
+                            "so it cannot route a drawn one; choose a rich "
+                            "pattern (2-term FET etc.) and press Generate",
+                            "warn")
+            return
         self._set_status("Forcing…" if force else "Routing…", T.AMBER)
         pipeline = self._mods["pipeline"]
         img = self._img
@@ -1791,8 +1977,13 @@ class AutoDrawTab(Tab):
         # Snapshot how this route was asked for; _on_routed stores it on the
         # device so save/load and the feedback log see the settings that
         # actually produced it.
+        # "drawn" is PROVENANCE: this device's shape came from the operator, not
+        # the detector. Nothing consumes it yet — it is recorded now because it
+        # cannot be recovered later, and a manual draw is exactly the correction
+        # a training pass would want as a label.
         self._route_meta = {"eparams": self._fields_to_prefs(),
-                            "epattern": pattern, "forced": bool(force)}
+                            "epattern": pattern, "forced": bool(force),
+                            "drawn": tri is not None}
         # Cross-set avoidance: other devices' metal are obstacles; their used pad
         # centres forbid a 2nd shared pad (an accidental parallel connection).
         obstacles, device_pads = self._cross_set()
@@ -1810,7 +2001,7 @@ class AutoDrawTab(Tab):
         else:
             def compute():
                 return self._compute_rich(img, ix, iy, pattern, method, P,
-                                          obstacles, device_pads, force)
+                                          obstacles, device_pads, force, tri)
 
         self.bridge.run_compute(compute, on_done=self._on_routed,
                                 on_error=lambda m: self._set_status(m, T.RED))
@@ -1942,7 +2133,8 @@ class AutoDrawTab(Tab):
                     "outline": getattr(d["res"], "outline", None),
                     "geom": self._device_geom(d["res"]),
                     "eparams": d.get("eparams"), "epattern": d.get("epattern"),
-                    "forced": d.get("forced"), "edited": d.get("edited")}
+                    "forced": d.get("forced"), "edited": d.get("edited"),
+                    "drawn": d.get("drawn")}
                    for i, d in enumerate(self._devices)]
         # The image-wide detected pads are a property of the FRAME, not of any
         # one device — store them once and hand the same list back to every
@@ -2100,13 +2292,20 @@ class AutoDrawTab(Tab):
                             for (x, y, w, h) in (g["detected"] or [])],
                    "eparams": d.get("eparams"), "epattern": d.get("epattern"),
                    "forced": bool(d.get("elec_forced")),
+                   "drawn": bool(d.get("elec_drawn")),
                    "site": d.get("site")}
             self._rebuild_obst(dev)
             self._devices.append(dev)
             self._result = res
         self._design_polys_px = self._all_design_polys()
+        # Restored devices are geometry, not a pick: there is nothing for
+        # Generate to re-route until the operator clicks or draws.
+        self._last_click = None
+        self._last_tri = None
+        self._route_failed = False
         self._repaint()
         self._reset_runstrip()
+        self._update_gate()
         n = len(self._devices)
         edited = sum(1 for d in self._devices if d.get("edited"))
         self._set_status(f"Loaded {n} device(s)" +
@@ -2121,10 +2320,106 @@ class AutoDrawTab(Tab):
     def _toggle_edit(self):
         self._edit = bool(self._edit_var.get())
         self._edrag = None
+        if self._edit and self._draw:       # a click cannot mean two things
+            self._draw_var.set(False)
+            self._draw = False
+            self._draw_pts = []
         self._repaint()
+        self._update_gate()
         self._set_status(
             "Edit routes: drag a lead/contact vertex to adjust" if self._edit
             else "Edit off", T.INK_SECONDARY if self._edit else T.MUTED)
+
+    # ------------------------------------------------- manual triangle drawing
+    #
+    # Ported from auto_pattern's "Draw △" toolbar mode (recognize.py's
+    # `state["mode"] == "draw"` + `_draw_add_point`): three clicks place a
+    # triangle by hand when the detector cannot find one. Here the finished
+    # triangle goes straight to the router, so it becomes a device exactly like a
+    # picked one — it just skips the detector.
+
+    def _toggle_draw(self):
+        self._draw = bool(self._draw_var.get())
+        self._draw_pts = []
+        if self._draw and self._edit:       # a click cannot mean two things
+            self._edit_var.set(False)
+            self._edit = False
+            self._edrag = None
+        self._repaint()
+        self._update_gate()
+        self._set_status(
+            "Draw: click corner 1 of 3 (Esc cancels)" if self._draw
+            else "Draw off", T.AMBER if self._draw else T.MUTED)
+
+    def _cancel_draw(self):
+        """Esc. A no-op outside draw mode, so the key stays predictable."""
+        if not self._draw:
+            return
+        self._draw_var.set(False)
+        self._toggle_draw()
+        self._set_status("Draw cancelled", T.MUTED)
+
+    def _draw_add_point(self, ix, iy):
+        """Place one corner; the third finishes the triangle and routes it."""
+        np = self._mods["np"]
+        self._draw_pts.append((float(ix), float(iy)))
+        if len(self._draw_pts) < 3:
+            self._repaint()
+            self._update_gate()
+            self._set_status(
+                f"Draw: click corner {len(self._draw_pts) + 1} of 3 "
+                "(Esc cancels)", T.AMBER)
+            return
+        v = np.asarray(self._draw_pts[:3], float)
+        if _poly_area(v) < _MIN_DRAW_AREA_PX:
+            # Three corners in a line are not a flake. Refuse rather than hand
+            # the router a proxy with no interior to anchor contacts in.
+            self._draw_pts = []
+            self._repaint()
+            self._update_gate()
+            self._set_status("Those 3 corners are in a line — click corners "
+                             "with some area between them", T.AMBER)
+            return
+        self._draw_var.set(False)
+        self._toggle_draw()                 # leave the mode, clear the preview
+        self._manual_route(v)
+
+    def _manual_route(self, v):
+        """Route the operator's own triangle, at its centroid."""
+        np = self._mods["np"]
+        c = np.asarray(v, float).mean(0)
+        self._last_click = (float(c[0]), float(c[1]))
+        self._last_tri = np.asarray(v, float)
+        self._do_route(self._last_click[0], self._last_click[1], force=False,
+                       tri=self._last_tri)
+
+    # Draw mode changes what a click DOES, so it is announced on the canvas
+    # itself — the thing whose behaviour changed — and not only by the checkbox
+    # across the window. Tagged "drawui", not "ov": "ov" means device overlay,
+    # and the layer accounting counts it.
+    _DRAW_HI = "#00E5FF"
+
+    def _draw_overlay(self):
+        t = self._img_to_canvas
+        cw, _ch = self._canvas_size()
+        self.canvas.create_rectangle(0, 0, cw, 22, fill=self._DRAW_HI,
+                                     outline="", tags="drawui")
+        self.canvas.create_text(
+            8, 4, anchor="nw", fill="#000000", font=T.font("mono", T.FS_SM),
+            text=f"DRAW TRIANGLE — click corner {len(self._draw_pts) + 1} of 3 "
+                 "· Esc cancels", tags="drawui")
+        for (ix, iy) in self._draw_pts:
+            px, py = t(ix, iy)
+            self.canvas.create_line(px - 6, py, px + 6, py, fill=self._DRAW_HI,
+                                    width=2, tags="drawui")
+            self.canvas.create_line(px, py - 6, px, py + 6, fill=self._DRAW_HI,
+                                    width=2, tags="drawui")
+        if len(self._draw_pts) >= 2:
+            pts = []
+            for (ix, iy) in self._draw_pts:
+                pts += list(t(ix, iy))
+            self.canvas.create_line(*pts, fill=self._DRAW_HI, width=1,
+                                    tags="drawui")
 
     @staticmethod
     def _edit_ribbons(res):
@@ -2450,12 +2745,13 @@ class AutoDrawTab(Tab):
             menu.grab_release()
 
     def _compute_rich(self, img, ix, iy, pattern, method, P,
-                      obstacles=None, device_pads=None, force=False):
+                      obstacles=None, device_pads=None, force=False, tri=None):
         """Route one of the rich generator patterns (fet2/fetn/fet3/hall/hallbar)
         at the click, avoiding ``obstacles`` (other devices' metal) and not
         sharing >1 pad with any ``device_pads`` device. ``force=True`` ignores
         the routing restrictions (overlap / parallel-share / not-enough-outward)
-        and returns a best-effort set for manual correction. Returns an
+        and returns a best-effort set for manual correction. ``tri`` is the
+        operator's hand-drawn triangle, which REPLACES the detector. Returns an
         AutodrawResult-shaped namespace (adding ``channel``/``etch``/``contacts``/
         ``leads``/``detected``) so overlays, the run strip, and cross-set
         avoidance can consume it. Runs on a compute thread."""
@@ -2498,7 +2794,13 @@ class AutoDrawTab(Tab):
         outline = None
         label = None
         conf = 0.0
-        if method == "opencv":
+        if tri is not None:
+            # The operator drew this triangle: it IS the answer, so no detector
+            # runs and no boundary is traced. A flood here could only contradict
+            # what they just said the flake is, and the Targets layer already
+            # draws their shape.
+            v = np.asarray(tri, float)
+        elif method == "opencv":
             v, outline = self._dl_triangle(img_u8, ix, iy)   # grabCut mask -> triangle + outline
         elif method == "smart":
             v, outline, label, conf = self._smart_triangle(img_u8, ix, iy)
@@ -2506,9 +2808,13 @@ class AutoDrawTab(Tab):
             v = self._click_pick(self._mods["pick_triangle_by_click_v2"], img_d, ix, iy)
         else:
             v = self._click_pick(self._mods["pick_triangle"], img_d, ix, iy)
-        if v is not None and outline is None:
+        if v is not None and outline is None and tri is None:
             # v1/v2 hand back a triangle only — trace the real boundary so the
             # operator can see how well the routing proxy fits the material.
+            # NOT for a drawn triangle: the flood answers a question the operator
+            # has already answered, and it answers it from the centroid, so on a
+            # flake the detector missed it happily traces whatever IS there — a
+            # contact pad, measured — and draws it as the material.
             outline = self._trace_outline(img_u8, ix, iy, v)
         if v is None:
             return SimpleNamespace(
@@ -2578,12 +2884,15 @@ class AutoDrawTab(Tab):
             dev = {"res": res, "obst": [], "padc": padc, "edited": False,
                    "eparams": dict(self._route_meta.get("eparams") or {}),
                    "epattern": self._route_meta.get("epattern"),
-                   "forced": bool(self._route_meta.get("forced"))}
+                   "forced": bool(self._route_meta.get("forced")),
+                   "drawn": bool(self._route_meta.get("drawn"))}
             self._rebuild_obst(dev)
             self._devices.append(dev)
             self._design_polys_px = self._all_design_polys()
+            self._route_failed = False
+            self._update_gate()
             self._record_feedback(
-                "force" if self._route_meta.get("forced") else "accept")
+                "force" if self._route_meta.get("forced") else "accept", dev)
             self._repaint()
             self._reset_runstrip()
             n = len(self._devices)
@@ -2603,6 +2912,11 @@ class AutoDrawTab(Tab):
         else:
             self._repaint()                # keep placed devices; just redraw
             self._set_status(res.msg or "No electrode set", T.AMBER)
+            # A failure is what makes Force meaningful, so this is where it
+            # becomes available — and the panel note now says so too, next to
+            # the button, rather than only here in the run strip.
+            self._route_failed = True
+            self._update_gate()
             self._run_note.configure(
                 text=(res.msg or "Route failed") + "  —  press Force to ignore "
                 "restrictions, then Edit routes to drag vertices.",
