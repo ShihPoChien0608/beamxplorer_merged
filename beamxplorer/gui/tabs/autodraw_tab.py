@@ -134,9 +134,16 @@ def _try_import_autodraw():
     return mods
 
 
-# Canvas fits the frame into this width; taller frames scale to fit height too.
-_VIEW_W = 520
-_VIEW_H = 380
+# The canvas's REQUESTED size — a 4:3 floor, not its real size: it fills the left
+# column and re-fits on <Configure>, so on any real monitor it is much larger.
+# The request is what has to fit inside the cockpit's 980x680 minsize alongside
+# the side column, so it stays modest on purpose.
+_VIEW_W = 560
+_VIEW_H = 420
+
+# Floor for the side column's width. It grows to whatever the params need (see
+# _build_side), so this only matters when they need less.
+_SIDE_W = 300
 
 # Half-width (px) of the native-res crop handed to a v1/v2 click picker, matching
 # auto_pattern's `gui_pick(win=700)` / `--win` default. The pickers are
@@ -293,7 +300,8 @@ class AutoDrawTab(Tab):
         self._view = None           # [ix0, iy0, ix1, iy1] view rect in image px
         self._pan = None            # drag-pan record (see _on_press)
         self._edit = False          # "Edit routes" mode: drag electrode vertices
-        self._edrag = None          # active vertex-drag {poly, ci, m}
+        self._edrag = None          # active route-handle drag (see _edit_hit)
+        self._tdrag = None          # active target-corner drag: a vertex index
         self._draw = False          # "Draw triangle" mode: clicks place corners
         self._draw_pts = []         # corners placed so far (0-2)
         self._route_meta = {}       # params/pattern/force/drawn of the in-flight route
@@ -312,6 +320,9 @@ class AutoDrawTab(Tab):
         # having drawn it).
         self._last_click = None
         self._last_tri = None
+        # The pending TARGET: the fitted shape Generate acts on, with draggable
+        # corners. See the two-step generation block. None = nothing picked.
+        self._pending = None
         self._route_failed = False  # the last route failed -> Force is worth offering
         self._result = None         # the most-recently routed device (for status)
         self._devices = []          # ALL routed devices: {res, obst, padc}
@@ -319,9 +330,21 @@ class AutoDrawTab(Tab):
         self._um_per_px = None
         self._mosaic = None         # MosaicMap from the last scan (px<->stage)
 
+        # LEFT is the workbench and NOTHING else, so the canvas gets the whole
+        # column. Frame Source and Scan & Stitch used to sit in this stack and
+        # charged the canvas ~300 px of height between them; the source is now a
+        # toolbar row above the view, and Scan & Stitch is a collapsed panel in
+        # the side column. Neither may go back into this stack: a section here
+        # competes with the canvas for height, and the loser is whichever one is
+        # packed second (measured: an expanded Scan & Stitch simply never mapped
+        # at 1229x691, because the canvas had already claimed the cavity).
+        #
+        # RIGHT scrolls. Stacked, its sections are ~1050 px tall against the
+        # ~790 px a 1080p screen leaves — so the Run Strip's last step was below
+        # the window, and a step you cannot reach is a step that does not exist.
         left = ttk.Frame(self, style="TFrame")
         left.pack(side="left", fill="both", expand=True)
-        right = ttk.Frame(self, style="TFrame")
+        right, rbody = self._build_side(self)
         right.pack(side="left", fill="y", padx=(T.PAD_L, 0))
 
         # Patterns come from the generator's registry (see _pattern_list), and
@@ -333,12 +356,12 @@ class AutoDrawTab(Tab):
         self._all = tuple(c for _l, c in self._patterns)
         self._layers = self._default_layers()
 
-        self._build_canvas(left)
-        self._build_source(left)
-        self._build_scan(left)
-        self._build_params(right)
-        self._build_layers(right)
-        self._build_runstrip(right)
+        self._build_canvas(left)    # mounts the frame-source toolbar itself
+        self._build_params(rbody)
+        self._build_layers(rbody)
+        self._build_runstrip(rbody)
+        self._build_scan(rbody)     # collapsed, last: setup, not the main path
+        self._side_wheel()          # the column is built; give it a mouse wheel
         self._update_gate()         # panel starts at step 1, not falsely live
 
         # First run: create this user's prefs seeded from the shared admin
@@ -350,13 +373,107 @@ class AutoDrawTab(Tab):
         except Exception:
             pass
 
+    # ------------------------------------------------------- layout scaffolding
+
+    def _build_side(self, parent):
+        """The right-hand column: the same sections, in a vertical scroller.
+
+        Returns ``(holder, body)`` — pack the holder, build into the body. The
+        param stack is taller than a 1080p window can show once Pattern, Layers
+        and the Run Strip are stacked, and a panel whose bottom is simply not
+        reachable is a panel whose Run Strip does not exist. It scrolls instead,
+        and the scrollbar appears only when there is something to scroll.
+        """
+        holder = ttk.Frame(parent, style="TFrame")
+        holder.columnconfigure(0, weight=1)
+        holder.rowconfigure(0, weight=1)
+        cv = tk.Canvas(holder, bg=T.BG, highlightthickness=0, bd=0,
+                       width=_SIDE_W, takefocus=0)
+        cv.grid(row=0, column=0, sticky="nsew")
+        sb = ttk.Scrollbar(holder, orient="vertical", command=cv.yview)
+        cv.configure(yscrollcommand=sb.set)
+        body = ttk.Frame(cv, style="TFrame")
+        win = cv.create_window(0, 0, anchor="nw", window=body)
+        self._side = SimpleNamespace(canvas=cv, bar=sb, body=body)
+
+        def _sync(_e=None):
+            # Width follows the content, as the un-scrolled column's did: a
+            # fixed one would clip a field rather than scroll to it, and this
+            # scroller only ever scrolls vertically.
+            w = max(_SIDE_W, body.winfo_reqwidth())
+            cv.itemconfigure(win, width=w)
+            cv.configure(width=w, scrollregion=cv.bbox("all"))
+            need = body.winfo_reqheight() > cv.winfo_height()
+            if need and not sb.winfo_ismapped():
+                sb.grid(row=0, column=1, sticky="ns")
+            elif not need and sb.winfo_ismapped():
+                sb.grid_remove()
+                cv.yview_moveto(0.0)        # nothing below; don't strand the view
+
+        body.bind("<Configure>", _sync)
+        cv.bind("<Configure>", _sync)
+        return holder, body
+
+    def _side_wheel(self):
+        """Give the side column a mouse wheel.
+
+        Bound per widget, NEVER with bind_all — the wheel means zoom-on-cursor
+        over the workbench canvas and pan in touchpad mode, and a global binding
+        would let a scroll aimed at the view move this column instead (and vice
+        versa). Entries and comboboxes keep their own wheel behaviour.
+        """
+        cv, sb = self._side.canvas, self._side.bar
+
+        def _wheel(event):
+            if not sb.winfo_ismapped():      # nothing to scroll -> not our event
+                return None
+            cv.yview_scroll(-1 if event.delta > 0 else 1, "units")
+            return "break"
+
+        stack = [self._side.body]
+        while stack:
+            w = stack.pop()
+            stack.extend(w.winfo_children())
+            if w.winfo_class() in ("TCombobox", "TEntry", "Entry", "Spinbox"):
+                continue
+            w.bind("<MouseWheel>", _wheel, add="+")
+        cv.bind("<MouseWheel>", _wheel, add="+")
+
+    def _collapsible(self, parent, title, subtitle="", expanded=False):
+        """A Section whose body folds away behind a +/- toggle in its header.
+
+        For the things that are set once a session and then cost the workbench
+        height for the rest of it."""
+        sec = W.Section(parent, title, subtitle)
+        btn = ttk.Button(sec.header_right, style="Ghost.TButton", width=3)
+        state = {"open": True}                       # Section packs its body
+
+        def _set(open_):
+            state["open"] = open_
+            if open_:
+                sec.body.pack(fill="both", expand=True, padx=T.PAD_L,
+                              pady=(0, T.PAD_L))
+            else:
+                sec.body.pack_forget()
+            btn.configure(text=("-" if open_ else "+"))
+
+        btn.configure(command=lambda: _set(not state["open"]))
+        btn.pack(side="right")
+        _set(bool(expanded))
+        sec.set_open = _set                          # for tests / callers
+        sec.is_open = lambda: state["open"]
+        return sec
+
     def _build_canvas(self, parent):
         sec = W.Section(parent, "Workbench",
-                        "Click a flake to route · drag to pan · wheel to zoom")
+                        "Click a flake to fit a target · G generates it · "
+                        "drag to pan · wheel to zoom")
         sec.pack(fill="both", expand=True)
+        self._wb_sec = sec          # nothing else may be packed beside it
         self._status_chip = sec.add_chip("status", "No image", T.MUTED)
+        self._build_source(sec.body)          # the frame-source toolbar row
         wrap = tk.Frame(sec.body, bg=T.GRAPHITE, width=_VIEW_W, height=_VIEW_H)
-        wrap.pack(fill="both", expand=True)   # grow the viewer with the window
+        wrap.pack(fill="both", expand=True, pady=(T.PAD_S, 0))
         wrap.pack_propagate(False)
         self.canvas = tk.Canvas(wrap, bg=T.GRAPHITE, highlightthickness=0,
                                 bd=0, width=_VIEW_W, height=_VIEW_H)
@@ -432,7 +549,7 @@ class AutoDrawTab(Tab):
         list is the single source of truth for both the binding and the hint.
         """
         return [
-            ("g", "G", "generate on the last pick"),
+            ("g", "G", "generate the picked target"),
             ("f", "F", "fit the view"),
             ("Escape", "Esc", "cancel drawing"),
         ]
@@ -467,9 +584,11 @@ class AutoDrawTab(Tab):
         self._repaint()
 
     def _build_source(self, parent):
-        sec = W.Section(parent, "Frame Source")
-        sec.pack(fill="x", pady=(T.PAD_L, 0))
-        row = ttk.Frame(sec.body, style="Card.TFrame")
+        """Where the frame comes from — ONE toolbar row, directly above the view.
+
+        It was a Section of its own in the left column, spending ~120 px of the
+        canvas's height on what fits comfortably on a line."""
+        row = ttk.Frame(parent, style="Card.TFrame")
         row.pack(fill="x")
         self._grab_btn = ttk.Button(row, text="Grab From Camera",
                                     style="Accent.TButton",
@@ -477,20 +596,23 @@ class AutoDrawTab(Tab):
         self._grab_btn.pack(side="left")
         self._open_btn = ttk.Button(row, text="Open Image…", style="TButton",
                                     command=self._open_image)
-        self._open_btn.pack(side="left", padx=(T.PAD, 0))
-        scalewrap = ttk.Frame(sec.body, style="Card.TFrame")
-        scalewrap.pack(fill="x", pady=(T.PAD, 0))
-        self._upp = W.LabeledField(scalewrap, "Scale", unit="µm/px", width=10,
+        self._open_btn.pack(side="left", padx=(T.PAD_S, 0))
+        self._upp = W.LabeledField(row, "Scale", unit="µm/px", width=8,
                                    initial="0.5076")
-        self._upp.pack(side="left")
-        self._upp_prov = ttk.Label(scalewrap, text="default (1.97 px/µm)",
+        self._upp.pack(side="left", padx=(T.PAD_L, 0))
+        self._upp_prov = ttk.Label(row, text="default (1.97 px/µm)",
                                    style="Muted.TLabel")
-        self._upp_prov.pack(side="left", padx=(T.PAD, 0))
+        self._upp_prov.pack(side="left", padx=(T.PAD_S, 0))
 
     def _build_scan(self, parent):
-        sec = W.Section(parent, "Scan & Stitch",
-                        "Move the stage over a grid, stitch a mosaic to route on")
+        # Collapsed: a chip is scanned once at the start of a session, and this
+        # panel then charged the canvas ~200 px of height for the rest of it.
+        sec = self._collapsible(
+            parent, "Scan & Stitch",
+            "Move the stage over a grid, stitch a mosaic to route on",
+            expanded=False)
         sec.pack(fill="x", pady=(T.PAD_L, 0))
+        self._scan_sec = sec
         self._grid = W.LabeledField(sec.body, "Grid (cols×rows)", unit="",
                                     width=8, initial="2x2")
         self._grid.pack(fill="x")
@@ -839,6 +961,15 @@ class AutoDrawTab(Tab):
         ttk.Checkbutton(brow2b, text="Draw triangle (3 clicks)",
                         variable=self._draw_var, style="TCheckbutton",
                         command=self._toggle_draw).pack(side="left")
+        # Two-step generation is the default (see the two-step block): the click
+        # fits a target, Generate routes it. This is the way back to routing on
+        # the click for anyone whose flakes the detector gets right first time.
+        brow2c = ttk.Frame(body, style="Card.TFrame")
+        brow2c.pack(anchor="w", pady=(T.PAD_S, 0))
+        self._one_step_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(brow2c, text="One-step: a click routes immediately",
+                        variable=self._one_step_var, style="TCheckbutton",
+                        command=self._toggle_one_step).pack(side="left")
         brow3 = ttk.Frame(body, style="Card.TFrame")
         brow3.pack(anchor="w", pady=(T.PAD_S, 0))
         ttk.Button(brow3, text="Save my defaults", style="Ghost.TButton",
@@ -860,7 +991,7 @@ class AutoDrawTab(Tab):
         """Reflect the workbench sequence on the panel: frame -> click a flake
         -> Generate. ONE place answers "what do I do now", so the note and the
         button states can never disagree with each other."""
-        picked = self._last_click is not None
+        picked = self._last_click is not None or self._pending is not None
         if self._draw:
             note = (f"Drawing a triangle: click corner {len(self._draw_pts) + 1}"
                     " of 3. Esc cancels.")
@@ -868,14 +999,26 @@ class AutoDrawTab(Tab):
         elif self._img is None:
             note = "Step 1 of 3 — grab or open a frame."
             colour = T.MUTED
-        elif not picked:
-            note = ("Step 2 of 3 — click a flake on the view. It routes on the "
-                    "click; Generate then re-routes it with these settings.")
-            colour = T.MUTED
         elif self._route_failed:
             note = ("Route failed. Force ignores the routing restrictions — "
                     "then tick 'Edit routes' to correct it by hand.")
             colour = T.AMBER
+        elif self._pending is not None and self._pending.get("dev") is None:
+            note = ("Step 3 of 3 — the target is fitted, not routed. Drag a "
+                    "corner to correct the shape, then Generate (or G over the "
+                    "view) routes it.")
+            colour = T.MUTED
+        elif self._pending is not None:      # generated; the target is still live
+            note = ("Routed. Drag a target corner to correct the shape, then "
+                    "Generate (or G) re-routes this device from it.")
+            colour = T.MUTED
+        elif not picked:
+            note = ("Step 2 of 3 — click a flake on the view. " +
+                    ("It routes on the click; Generate then re-routes it with "
+                     "these settings." if self._one_step() else
+                     "It fits the target and draws it, without routing; "
+                     "Generate then routes that shape."))
+            colour = T.MUTED
         else:
             # "re-runs the last pick", NOT "re-routes": Generate replays the
             # pick through _route, so on a flake that already has a device the
@@ -1067,6 +1210,44 @@ class AutoDrawTab(Tab):
                     "leaked fill and drawing none" % (a_poly / a_tri), "warn")
                 return None
         return poly
+
+    def _no_target_msg(self, method) -> str:
+        return ("Nothing selectable at that click — try again"
+                if method == "smart" else
+                "No triangle found at that click — try again")
+
+    def _fit_target(self, img_u8, img_d, ix, iy, method, tri=None, outline=None):
+        """The click -> ``(triangle, outline, label, confidence)``.
+
+        The ONE place a detector is called from, so two-step generation fits
+        exactly the target the router would have picked for itself: step 1 calls
+        this, step 2 hands the (possibly corrected) triangle straight back as
+        ``tri`` and no detector runs a second time. ``outline`` is a boundary
+        already traced for this target, carried through rather than re-traced.
+        Runs on a compute thread."""
+        np = self._mods["np"]
+        if tri is not None:
+            # This triangle IS the answer -- the operator drew it, corrected it,
+            # or step 1 already fitted it. No detector runs and no boundary is
+            # traced: a flood here could only contradict what they just said the
+            # flake is, and the Targets layer already draws their shape.
+            return np.asarray(tri, float), outline, None, 0.0
+        label = None
+        conf = 0.0
+        outline = None
+        if method == "opencv":
+            v, outline = self._dl_triangle(img_u8, ix, iy)   # grabCut mask -> triangle + outline
+        elif method == "smart":
+            v, outline, label, conf = self._smart_triangle(img_u8, ix, iy)
+        elif method == "v2":
+            v = self._click_pick(self._mods["pick_triangle_by_click_v2"], img_d, ix, iy)
+        else:
+            v = self._click_pick(self._mods["pick_triangle"], img_d, ix, iy)
+        if v is not None and outline is None:
+            # v1/v2 hand back a triangle only — trace the real boundary so the
+            # operator can see how well the routing proxy fits the material.
+            outline = self._trace_outline(img_u8, ix, iy, v)
+        return v, outline, label, conf
 
     def _pattern_code(self) -> str:
         lbl = self._pattern_label.get()
@@ -1356,6 +1537,8 @@ class AutoDrawTab(Tab):
         # live, pointing at coordinates that now mean something else entirely.
         self._last_click = None
         self._last_tri = None
+        self._pending = None
+        self._tdrag = None
         self._route_failed = False
         h, w = img.shape[:2]
         self._fit_view()
@@ -1435,6 +1618,8 @@ class AutoDrawTab(Tab):
         self._render_view()
         for dev in self._devices:
             self._draw_overlays(dev["res"])
+        if self._pending is not None:       # the target + its corner handles
+            self._draw_pending()
         if self._edit:                      # draggable route-vertex handles
             self._draw_edit_handles()
         if self._draw:                      # the mode banner + placed corners
@@ -1454,6 +1639,11 @@ class AutoDrawTab(Tab):
             if hit is not None:
                 self._edrag = hit
                 return
+        elif not self._draw:       # else: a corner of the target awaiting Generate
+            vi = self._target_vertex_at(*self._canvas_to_img(event.x, event.y))
+            if vi is not None:
+                self._tdrag = vi
+                return
         self._pan = {"px": event.x, "py": event.y, "view": list(self._view),
                      "moved": False, "mid": False}
 
@@ -1465,6 +1655,9 @@ class AutoDrawTab(Tab):
                      "moved": True, "mid": True}
 
     def _on_motion(self, event):
+        if self._tdrag is not None:         # dragging a target corner
+            self._target_move(self._tdrag, *self._canvas_to_img(event.x, event.y))
+            return
         if self._edrag is not None:         # dragging a route vertex
             self._edit_move(self._edrag, *self._canvas_to_img(event.x, event.y))
             return
@@ -1483,6 +1676,14 @@ class AutoDrawTab(Tab):
         self._repaint()
 
     def _on_release(self, event):
+        if self._tdrag is not None:         # finished dragging a target corner
+            self._tdrag = None
+            self._update_gate()
+            self._set_status(
+                "Target corrected — G / Generate re-routes it"
+                if (self._pending or {}).get("dev") is not None
+                else "Target corrected — press G / Generate to route it", T.GREEN)
+            return
         if self._edrag is not None:         # finished dragging a route vertex
             dev = self._edrag.get("dev")
             if dev is not None:
@@ -1554,6 +1755,14 @@ class AutoDrawTab(Tab):
         self._repaint()
 
     def _reroute(self):
+        """G / Generate: turn the target that is showing into metal.
+
+        Under two-step generation this is the second half of a pick — the click
+        fitted a target and drew it, this routes it — so a misrecognised shape
+        costs a corner drag rather than a wasted route."""
+        if self._pending is not None:
+            self._generate_pending(force=False)
+            return
         # Reachable with nothing picked via the G key, which does not know the
         # button is disabled — so say it on the status chip, where the operator
         # is looking, and not only in the Console tab.
@@ -1925,6 +2134,8 @@ class AutoDrawTab(Tab):
                                                    [dev]):
                     return
                 del self._devices[i]
+                if self._pending is not None and self._pending.get("dev") is dev:
+                    self._pending = None    # its target went with it
                 self._result = self._devices[-1]["res"] if self._devices else None
                 self._design_polys_px = self._all_design_polys()
                 self._repaint(); self._reset_runstrip()
@@ -1932,12 +2143,111 @@ class AutoDrawTab(Tab):
                     f"Removed device — {len(self._devices)} left", T.INK_SECONDARY)
                 self._update_gate()
                 return
+        # Two-step, unless asked otherwise — and never for the legacy 3-term T,
+        # which routes from a CLICK (pipeline.autodraw_electrodes picks its own
+        # triangle and has no override). Showing corner handles for a shape that
+        # cannot be honoured would be an offer to correct something that then
+        # silently is not corrected; and since two-step hands the target back as
+        # `tri`, _do_route would refuse every Generate on that pattern outright.
+        if tri is None and not self._one_step() and \
+                self._pattern_code() in self._rich:
+            self._pick_target(ix, iy)       # two-step: fit and show, don't route
+            return
         self._do_route(ix, iy, force=False, tri=tri)
+
+    # ---------------------------------------------------- two-step generation
+    #
+    # Ported from auto_pattern's bench, where picking a target and generating its
+    # electrodes are two separate acts. Routing on the click reads as faster, and
+    # is — right up until the detector fits the wrong shape, which is the case
+    # the manual draw tool and the Force button both exist for. Then the route is
+    # wasted work on a proxy the operator was always going to correct, and it has
+    # to be thrown away and re-run anyway. So the click ends at a TARGET with
+    # draggable corners, and Generate (or G) turns that target into metal.
+    #
+    # `_pending` is that target, and it stays live after generating: its corners
+    # keep their handles, so a shape can be corrected and re-generated without
+    # re-picking it. `dev` is the device it produced, so a re-generate REPLACES
+    # that device rather than stacking a second one onto the same flake.
+
+    def _one_step(self) -> bool:
+        return bool(self._one_step_var.get())
+
+    def _toggle_one_step(self):
+        self._update_gate()
+        self._set_status(
+            "One-step: a click routes immediately" if self._one_step()
+            else "Two-step: a click fits the target, G / Generate routes it",
+            T.INK_SECONDARY)
+
+    def _pick_target(self, ix, iy):
+        """Step 1: fit the target under the click and show it, WITHOUT routing."""
+        self._set_status("Finding the target…", T.AMBER)
+        img = self._img
+        method = self._method.get()
+        if method == "opencv" and not self._cv2_ok():   # same fallback as _do_route
+            self.bridge.log("OpenCV (cv2) not installed — using v2. Install it "
+                            "with: pip install -e .[dl]", "warn")
+            method = "v2"
+
+        def compute():
+            img_u8, img_d = self._mods["io"].read_gray(img)
+            return self._fit_target(img_u8, img_d, ix, iy, method)
+
+        self.bridge.run_compute(
+            compute, on_done=lambda r: self._target_picked(ix, iy, method, r),
+            on_error=lambda m: self._set_status(m, T.RED))
+
+    def _target_picked(self, ix, iy, method, found):
+        """Step 1 finished: hold the target and draw it with draggable corners."""
+        v, outline, label, conf = found
+        if v is None:
+            self._pending = None
+            self._repaint()
+            self._update_gate()
+            self._set_status(self._no_target_msg(method), T.AMBER)
+            return
+        self._pending = {"tri": v, "outline": outline, "click": (ix, iy),
+                         "label": label, "conf": conf, "drawn": False,
+                         "dev": None, "moved": False}
+        self._repaint()
+        self._update_gate()
+        # smart-select also says WHAT it thinks it grabbed — worth showing, since
+        # a "particle" or "pad" hit means the click missed the flake, and that is
+        # exactly the misfit the operator is here to catch before routing.
+        what = f"Target {label} ({conf:.0%})" if label else "Target found"
+        self._set_status(
+            f"{what} — drag a corner to correct it, then G / Generate",
+            T.GREEN if (not label or label in ("triangle", "flake_other"))
+            else T.AMBER)
+
+    def _generate_pending(self, force=False):
+        """Step 2: route the pending target."""
+        p = self._pending
+        dev = p.get("dev")
+        if dev is not None and dev in self._devices:
+            # It has been generated once already, so this is a re-generate: drop
+            # the device it made. Leaving it would put two devices on one flake.
+            if not self._confirm_discard_edits("Re-generating this device",
+                                               [dev]):
+                return
+            self._devices.remove(dev)
+            self._result = self._devices[-1]["res"] if self._devices else None
+            self._design_polys_px = self._all_design_polys()
+            p["dev"] = None
+        self._do_route(p["click"][0], p["click"][1], force=force, tri=p["tri"],
+                       outline=p.get("outline"),
+                       # A corner they dragged makes the shape theirs, not the
+                       # detector's — which is exactly what `drawn` records.
+                       drawn=bool(p.get("drawn") or p.get("moved")))
 
     def _force_route(self):
         """Re-route the last click IGNORING restrictions (lead overlap / parallel
         pad-share / not-enough-outward). The generator returns a set even if it
         breaks a rule; the user then hand-corrects it by dragging vertices."""
+        if self._pending is not None:
+            self._generate_pending(force=True)
+            return
         if self._last_click is None:
             self._set_status("Click a flake on the view first", T.AMBER)
             self.bridge.log("Click a flake first", "warn")
@@ -1945,19 +2255,23 @@ class AutoDrawTab(Tab):
         self._do_route(self._last_click[0], self._last_click[1], force=True,
                        tri=self._last_tri)
 
-    def _do_route(self, ix, iy, force=False, tri=None):
+    def _do_route(self, ix, iy, force=False, tri=None, outline=None, drawn=None):
         if tri is not None and self._pattern_code() not in self._rich:
             # The legacy 3-term T routes from a CLICK: pipeline.autodraw_electrodes
             # picks its own triangle and has no override. Say so, rather than
             # route the detector's triangle and pass it off as the operator's.
-            # The drawn triangle is kept, so switching pattern + Generate works.
-            self._set_status("'3-term T (classic)' cannot route a drawn "
-                             "triangle — pick another pattern, then Generate",
-                             T.AMBER)
+            # The target is kept, so switching pattern + Generate works.
+            #
+            # Reachable by picking a target under a rich pattern and THEN
+            # switching to this one — clicking with it selected never fits a
+            # target in the first place (see _route).
+            self._set_status("'3-term T (classic)' picks its own triangle — it "
+                             "cannot route this one. Choose another pattern, "
+                             "then Generate", T.AMBER)
             self.bridge.log("The legacy 3-term T path picks its own triangle, "
-                            "so it cannot route a drawn one; choose a rich "
-                            "pattern (2-term FET etc.) and press Generate",
-                            "warn")
+                            "so it cannot route a target you drew or corrected; "
+                            "choose a rich pattern (2-term FET etc.) and press "
+                            "Generate", "warn")
             return
         self._set_status("Forcing…" if force else "Routing…", T.AMBER)
         pipeline = self._mods["pipeline"]
@@ -1981,9 +2295,17 @@ class AutoDrawTab(Tab):
         # the detector. Nothing consumes it yet — it is recorded now because it
         # cannot be recovered later, and a manual draw is exactly the correction
         # a training pass would want as a label.
+        #
+        # It is passed IN, never inferred from `tri is not None`: under two-step
+        # generation every Generate hands back a triangle, so inferring it would
+        # mark every device on the chip operator-drawn and the label would mean
+        # nothing. `None` keeps the old inference for callers that pass a bare
+        # drawn triangle and nothing else.
+        if drawn is None:
+            drawn = tri is not None
         self._route_meta = {"eparams": self._fields_to_prefs(),
                             "epattern": pattern, "forced": bool(force),
-                            "drawn": tri is not None}
+                            "drawn": bool(drawn)}
         # Cross-set avoidance: other devices' metal are obstacles; their used pad
         # centres forbid a 2nd shared pad (an accidental parallel connection).
         obstacles, device_pads = self._cross_set()
@@ -2001,7 +2323,8 @@ class AutoDrawTab(Tab):
         else:
             def compute():
                 return self._compute_rich(img, ix, iy, pattern, method, P,
-                                          obstacles, device_pads, force, tri)
+                                          obstacles, device_pads, force, tri,
+                                          outline)
 
         self.bridge.run_compute(compute, on_done=self._on_routed,
                                 on_error=lambda m: self._set_status(m, T.RED))
@@ -2302,6 +2625,7 @@ class AutoDrawTab(Tab):
         # Generate to re-route until the operator clicks or draws.
         self._last_click = None
         self._last_tri = None
+        self._pending = None
         self._route_failed = False
         self._repaint()
         self._reset_runstrip()
@@ -2320,6 +2644,7 @@ class AutoDrawTab(Tab):
     def _toggle_edit(self):
         self._edit = bool(self._edit_var.get())
         self._edrag = None
+        self._tdrag = None
         if self._edit and self._draw:       # a click cannot mean two things
             self._draw_var.set(False)
             self._draw = False
@@ -2385,13 +2710,19 @@ class AutoDrawTab(Tab):
         self._manual_route(v)
 
     def _manual_route(self, v):
-        """Route the operator's own triangle, at its centroid."""
+        """Route the operator's own triangle, at its centroid.
+
+        Routes on the spot even under two-step generation, which exists to catch
+        a MISRECOGNISED shape: nothing recognised this one — the operator placed
+        all three corners themselves, so there is no fit for them to check. The
+        target stays live afterwards like any other, so the corners are still
+        draggable if they want to nudge one and re-generate."""
         np = self._mods["np"]
         c = np.asarray(v, float).mean(0)
         self._last_click = (float(c[0]), float(c[1]))
         self._last_tri = np.asarray(v, float)
         self._do_route(self._last_click[0], self._last_click[1], force=False,
-                       tri=self._last_tri)
+                       tri=self._last_tri, drawn=True)
 
     # Draw mode changes what a click DOES, so it is announced on the canvas
     # itself — the thing whose behaviour changed — and not only by the checkbox
@@ -2421,62 +2752,88 @@ class AutoDrawTab(Tab):
             self.canvas.create_line(*pts, fill=self._DRAW_HI, width=1,
                                     tags="drawui")
 
-    @staticmethod
-    def _edit_ribbons(res):
-        """Editable route ribbons of a device: leads + contacts (each an offset
-        outline with an even vertex count)."""
-        for cat in ("leads", "contacts"):
-            for poly in (getattr(res, cat, None) or []):
-                if poly is not None and len(poly) >= 4 and len(poly) % 2 == 0:
-                    yield poly
+    # ------------------------------------------------ the target's own corners
+    #
+    # Ported from auto_pattern's `_vertex_at` / `set_vertices`. The ROUTING PROXY
+    # is a triangle whatever the flake really looks like, and it is the triangle
+    # the generator anchors contacts in — so the triangle is what has to be
+    # correctable, and the traced outline is drawn beside it as the evidence of
+    # how well the proxy fits the material.
+    #
+    # These handles are live WITHOUT "Edit routes": that mode redefines the left
+    # click for route ribbons, and a target correction is meant to sit inside the
+    # click -> drag -> G loop rather than behind a toggle.
 
-    def _edit_hit(self, ix, iy):
-        """Nearest draggable route CENTRE point to (ix,iy) within ~14 screen px.
-        A route ribbon has 2N offset-outline vertices; centre-point ci is the
-        midpoint of vertex ci and vertex (m-1-ci)."""
+    def _target_vertex_at(self, ix, iy):
+        """The pending target's corner under (ix,iy) -> vertex index, or None.
+
+        The grab radius is ~12 screen px but CAPPED at 0.35x the target's
+        shortest edge. Zoomed out, a flake is a few pixels across and every
+        corner is within 12 screen px of the click; the cap is what keeps a click
+        on a small target a CLICK (pick / pan) instead of an accidental grab of
+        whichever corner happened to be nearest."""
+        p = self._pending
+        if p is None:
+            return None
         np = self._mods["np"]
-        rad = 14.0 * (self._view[2] - self._view[0]) / self._canvas_size()[0]
+        v = np.asarray(p["tri"], float)
+        n = len(v)
+        if n < 3:
+            return None
+        shortest = min(float(np.hypot(*(v[i] - v[(i + 1) % n]))) for i in range(n))
         best = None
-        bestd = rad
-        for dev in self._devices:
-            for poly in self._edit_ribbons(dev["res"]):
-                m = len(poly)
-                for ci in range(m // 2):
-                    cx = 0.5 * (poly[ci][0] + poly[m - 1 - ci][0])
-                    cy = 0.5 * (poly[ci][1] + poly[m - 1 - ci][1])
-                    dd = float(np.hypot(cx - ix, cy - iy))
-                    if dd < bestd:
-                        bestd = dd
-                        best = {"poly": poly, "ci": ci, "m": m, "dev": dev}
+        bestd = min(self._pick_r(12.0), 0.35 * shortest)
+        for vi in range(n):
+            d = float(np.hypot(v[vi][0] - ix, v[vi][1] - iy))
+            if d <= bestd:
+                bestd = d
+                best = vi
         return best
 
-    def _edit_move(self, hit, ix, iy):
-        """Move a route centre-point to (ix,iy), shifting BOTH offset-outline
-        vertices by the same delta so the wire keeps its width. Mutates the poly
-        in place — the same array object lives in ``res.polys``, so the design
-        updates automatically."""
-        poly = hit["poly"]; ci = hit["ci"]; m = hit["m"]
-        cx = 0.5 * (poly[ci][0] + poly[m - 1 - ci][0])
-        cy = 0.5 * (poly[ci][1] + poly[m - 1 - ci][1])
-        dx = ix - cx; dy = iy - cy
-        poly[ci][0] += dx; poly[ci][1] += dy
-        poly[m - 1 - ci][0] += dx; poly[m - 1 - ci][1] += dy
+    def _target_move(self, vi, ix, iy):
+        """Move one corner of the pending target (auto_pattern's `set_vertices`).
+
+        Only the target moves. A device already generated from it is left exactly
+        as it is until Generate runs again — the shape and the route it produced
+        are two different answers, and silently re-routing under the operator
+        mid-drag is what the whole two-step flow exists to avoid."""
+        np = self._mods["np"]
+        p = self._pending
+        v = np.array(p["tri"], float)
+        v[vi] = (float(ix), float(iy))
+        p["tri"] = v
+        p["moved"] = True
         self._repaint()
 
-    def _draw_edit_handles(self):
+    def _draw_pending(self):
+        """The target awaiting Generate: its traced outline (the real material),
+        its routing triangle dashed over that, and a square handle on each
+        corner. Tagged "pend", not "ov": "ov" means device metal, and the layer
+        accounting counts it."""
+        p = self._pending
         t = self._img_to_canvas
-        for dev in self._devices:
-            for poly in self._edit_ribbons(dev["res"]):
-                m = len(poly)
-                for ci in range(m // 2):
-                    cx = 0.5 * (poly[ci][0] + poly[m - 1 - ci][0])
-                    cy = 0.5 * (poly[ci][1] + poly[m - 1 - ci][1])
-                    px, py = t(cx, cy)
-                    self.canvas.create_oval(px - 3, py - 3, px + 3, py + 3,
-                                            outline="#FFFFFF", fill=self._GOLD,
-                                            width=1, tags="ov")
 
-    # ------------------------------------- right-click structural route edits
+        def pts_of(poly):
+            pts = []
+            for vx, vy in poly:
+                pts += list(t(float(vx), float(vy)))
+            return pts
+
+        out = p.get("outline")
+        if out is not None and len(out) >= 3:
+            self.canvas.create_polygon(
+                pts_of(out), outline=self._layer("outline")["color"], fill="",
+                width=2, tags="pend")
+        tri = p["tri"]
+        self.canvas.create_polygon(pts_of(tri), outline=self._MAGENTA, fill="",
+                                   width=2, dash=(5, 3), tags="pend")
+        for vx, vy in tri:
+            px, py = t(float(vx), float(vy))
+            self.canvas.create_rectangle(px - 4, py - 4, px + 4, py + 4,
+                                         outline="#FFFFFF", fill=self._MAGENTA,
+                                         width=1, tags="pend")
+
+    # ------------------------------------------ route editing: ONE poly model
     #
     # Ported from the auto_pattern bench, where a poly is addressed by
     # ``(triangle id, elec_edit index)`` and redrawn through a matplotlib
@@ -2484,8 +2841,45 @@ class AutoDrawTab(Tab):
     # simply repainted; the geometry maths is identical. Categories are the
     # generator's own geometry lists, so an edit lands on the same arrays the
     # design and the GDS are built from.
+    #
+    # The drag handles and the right-click menu address that geometry through
+    # ONE model, because two models over one array is precisely what broke:
+    #
+    #   * A RIBBON (a lead or a contact) is metal the generator laid down by
+    #     OFFSETTING A CENTRELINE — `route.py` and `generate.py` build every one
+    #     of them with `offset_polyline(centreline, half_widths)`. Its real
+    #     degrees of freedom are that centreline and those half-widths, so a
+    #     handle grabs a cross-section and `offset_polyline` REBUILDS the outline
+    #     after every edit (which is also what keeps a tapered lead tapered:
+    #     half_w is per-vertex). `_elec_recover_centre` is the one place that
+    #     knows the 2N outline layout, and it exists to recover the model from a
+    #     stored poly — nothing pairs vertices at drag time.
+    #   * Anything else (etch / channel / exposure) has no centreline to recover,
+    #     so it is a plain polygon and its handles are its own vertices.
+    #
+    # Until 2026-07-17 these were two systems with incompatible invariants. The
+    # drag side inferred the pairing from indices (centre `ci` == the midpoint of
+    # vertex `ci` and vertex `m-1-ci`) and skipped any poly whose vertex count
+    # was odd; the menu side offered `np.insert` of ONE vertex into that same
+    # array. So an insert made the count odd, which made every handle on that
+    # ribbon VANISH — and a second insert brought them back, that being what an
+    # even count again means — and it destroyed the pairing, so the next drag
+    # moved two unrelated vertices together and the ribbon braided through
+    # itself. Neither is reachable now: a ribbon has no bare-vertex edit to make,
+    # and nothing infers a pairing.
 
     _EDIT_CATS = ("leads", "contacts", "channel", "etch", "exposure")
+
+    # The categories whose polys are offset ribbons. The rest are plain polygons.
+    _RIBBON_CATS = ("leads", "contacts")
+
+    # What ONE poly of each category is called, for the status line. Not
+    # `cat[:-1]`, which reads "a etc" for etch and "a channe" for channel.
+    _CAT_NOUN = {"leads": "lead", "contacts": "contact", "channel": "channel",
+                 "etch": "etch shape", "exposure": "exposure region"}
+
+    def _noun(self, cat) -> str:
+        return self._CAT_NOUN.get(cat, cat)
 
     def _pick_r(self, screen_px: float = 10.0) -> float:
         """A screen-pixel grab radius converted to image units at this zoom, so
@@ -2507,11 +2901,14 @@ class AutoDrawTab(Tab):
         return getattr(dev["res"], cat, None)
 
     def _elec_vertex_at(self, ix, iy):
-        """Nearest editable vertex to the click -> (dev, cat, idx, vi)."""
+        """Nearest PLAIN-polygon vertex to the click -> (dev, cat, idx, vi).
+
+        Ribbons are excluded: they are edited by cross-section, and a bare vertex
+        on one has no side to belong to."""
         pick = self._pick_r()
         best = None
         bestd = pick
-        for dev, cat, idx, poly in self._elec_polys():
+        for dev, cat, idx, poly in self._elec_plain_polys():
             for vi in range(len(poly)):
                 d = math.hypot(float(poly[vi][0]) - ix, float(poly[vi][1]) - iy)
                 if d < bestd:
@@ -2520,13 +2917,13 @@ class AutoDrawTab(Tab):
         return best
 
     def _elec_edge_at(self, ix, iy):
-        """Nearest polygon EDGE to the click -> (dev, cat, idx, seg_i, px, py),
-        the click projected onto edge ``seg_i -> seg_i+1`` (closed: last wraps
-        to first). That projected point is where a new vertex goes."""
+        """Nearest PLAIN-polygon EDGE to the click -> (dev, cat, idx, seg_i, px,
+        py), the click projected onto edge ``seg_i -> seg_i+1`` (closed: last
+        wraps to first). That projected point is where a new vertex goes."""
         pick = self._pick_r()
         best = None
         bestd = pick
-        for dev, cat, idx, poly in self._elec_polys():
+        for dev, cat, idx, poly in self._elec_plain_polys():
             n = len(poly)
             for si in range(n):
                 ax, ay = float(poly[si][0]), float(poly[si][1])
@@ -2558,23 +2955,22 @@ class AutoDrawTab(Tab):
                 best = (dev, cat, idx)
         return best
 
-    # -- centreline (cross-section) ops: a wire is an offset outline of 2N
-    # vertices, so vertex i and vertex 2N-1-i are the two sides of ONE
-    # cross-section. Only even-count ribbons qualify: once a bare vertex has
-    # been inserted the pairing is gone, and rebuilding through offset_polyline
-    # would silently drop that vertex.
+    # ------------------------------------------------------ the ribbon model
 
     @staticmethod
     def _is_ribbon(poly) -> bool:
+        """Whether ``poly`` can be READ BACK as an offset outline: a left side
+        and a right side (so an even count), and at least one cross-section at
+        each end."""
         return poly is not None and len(poly) >= 4 and len(poly) % 2 == 0
 
-    def _elec_ribbons(self):
-        for dev, cat, idx, poly in self._elec_polys():
-            if cat in ("leads", "contacts") and self._is_ribbon(poly):
-                yield dev, cat, idx, poly
-
     def _elec_recover_centre(self, poly):
-        """Offset-outline poly (2N verts) -> (centres Nx2, half-widths N)."""
+        """Offset-outline poly (2N verts) -> (centres Nx2, half-widths N).
+
+        ``offset_polyline`` emits ``vstack([left, right[::-1]])``, so vertex i
+        and vertex 2N-1-i are the two sides of ONE cross-section and this inverts
+        it exactly. It is the ONLY reader of that layout, and it runs against a
+        STORED poly — the model it returns is what every edit works on."""
         np = self._mods["np"]
         poly = np.asarray(poly, float)
         m = len(poly)
@@ -2584,17 +2980,121 @@ class AutoDrawTab(Tab):
                          for i in range(n)])
         return centres, half
 
+    def _ribbon_of(self, cat, poly):
+        """``(centres, half_widths)`` for a ribbon poly, else None.
+
+        None means "edit this one vertex by vertex" — either it is not a ribbon
+        category, or its vertex count is odd, which no ``offset_polyline`` output
+        ever is. An odd lead can only be a poly some older build damaged, and
+        there is no centreline to recover from it; it degrades to plain vertex
+        editing rather than being silently mispaired (or, as it was, losing its
+        handles altogether)."""
+        if cat not in self._RIBBON_CATS or not self._is_ribbon(poly):
+            return None
+        return self._elec_recover_centre(poly)
+
+    def _elec_ribbons(self):
+        """``(dev, cat, idx, poly, centres, half)`` for every ribbon."""
+        for dev, cat, idx, poly in self._elec_polys():
+            model = self._ribbon_of(cat, poly)
+            if model is not None:
+                yield dev, cat, idx, poly, model[0], model[1]
+
+    def _elec_plain_polys(self):
+        """``(dev, cat, idx, poly)`` for every poly edited vertex-by-vertex."""
+        for dev, cat, idx, poly in self._elec_polys():
+            if self._ribbon_of(cat, poly) is None:
+                yield dev, cat, idx, poly
+
+    # --------------------------------------------- handles (drag) — one model
+
+    def _edit_handles(self):
+        """Every draggable handle -> ``(dev, cat, idx, kind, k, x, y)``.
+
+        ``kind`` is "centre" (index ``k`` into a ribbon's centreline) or "vertex"
+        (index ``k`` into a plain polygon). Every editable poly yields handles of
+        exactly one kind, so a handle can never mean two things."""
+        for dev, cat, idx, poly in self._elec_polys():
+            model = self._ribbon_of(cat, poly)
+            if model is None:
+                for k, p in enumerate(poly):
+                    yield dev, cat, idx, "vertex", k, float(p[0]), float(p[1])
+            else:
+                for k, c in enumerate(model[0]):
+                    yield dev, cat, idx, "centre", k, float(c[0]), float(c[1])
+
+    def _edit_hit(self, ix, iy):
+        """Nearest draggable handle to (ix,iy) within ~14 screen px, or None."""
+        best = None
+        bestd = self._pick_r(14.0)
+        for dev, cat, idx, kind, k, x, y in self._edit_handles():
+            d = math.hypot(x - ix, y - iy)
+            if d < bestd:
+                bestd = d
+                best = {"dev": dev, "cat": cat, "idx": idx, "kind": kind, "k": k}
+        return best
+
+    def _set_centre(self, dev, cat, idx, k, x, y) -> bool:
+        """Move cross-section ``k`` of a ribbon to (x,y) and re-offset the wire.
+
+        False (and the ribbon untouched) if the move degenerates the centreline —
+        two cross-sections landing on top of each other, which offset_polyline
+        refuses because there is no direction left to offset along."""
+        np = self._mods["np"]
+        off = self._mods["offset_polyline"]
+        seq = self._seq_of(dev, cat)
+        model = self._ribbon_of(cat, seq[idx])
+        if model is None:
+            return False
+        centres, half = model
+        centres[k] = (float(x), float(y))
+        newp = off(centres, half)
+        if newp is None:
+            return False
+        seq[idx] = np.asarray(newp, float)
+        return True
+
+    def _edit_move(self, hit, ix, iy):
+        """Drag one handle to (ix,iy).
+
+        A ribbon cross-section moves its CENTRE and the outline is rebuilt from
+        the centreline, so the wire keeps its width, its sides stay sides, and
+        the corner re-mitres. A plain vertex simply moves."""
+        dev, cat, idx, k = hit["dev"], hit["cat"], hit["idx"], hit["k"]
+        if hit["kind"] == "centre":
+            if not self._set_centre(dev, cat, idx, k, ix, iy):
+                return
+        else:
+            poly = self._seq_of(dev, cat)[idx]
+            poly[k][0] = float(ix)
+            poly[k][1] = float(iy)
+        # Rebuild what is derived: _set_centre REPLACES the array, so res.polys
+        # and the obstacle set no longer reference it. (This also repaints.)
+        self._refresh_device(dev)
+
+    def _draw_edit_handles(self):
+        """The handles themselves — a gold dot on a wire's centreline, a smaller
+        magenta one on a plain polygon's vertex. The colour is what tells the
+        operator which edit the handle under the cursor is."""
+        t = self._img_to_canvas
+        for _dev, _cat, _idx, kind, _k, x, y in self._edit_handles():
+            px, py = t(x, y)
+            r = 3.0 if kind == "centre" else 2.5
+            self.canvas.create_oval(
+                px - r, py - r, px + r, py + r, outline="#FFFFFF",
+                fill=(self._GOLD if kind == "centre" else self._MAGENTA),
+                width=1, tags="ov")
+
+    # ------------------------------------------------- cross-section pickers
+
     def _elec_center_at(self, ix, iy):
         """Nearest wire CROSS-SECTION to the click -> (dev, cat, idx, pi)."""
         pick = self._pick_r()
         best = None
         bestd = pick
-        for dev, cat, idx, poly in self._elec_ribbons():
-            m = len(poly)
-            for pi in range(m // 2):
-                cx = 0.5 * (float(poly[pi][0]) + float(poly[m - 1 - pi][0]))
-                cy = 0.5 * (float(poly[pi][1]) + float(poly[m - 1 - pi][1]))
-                d = math.hypot(cx - ix, cy - iy)
+        for dev, cat, idx, _poly, centres, _half in self._elec_ribbons():
+            for pi, c in enumerate(centres):
+                d = math.hypot(float(c[0]) - ix, float(c[1]) - iy)
                 if d < bestd:
                     bestd = d
                     best = (dev, cat, idx, pi)
@@ -2602,12 +3102,17 @@ class AutoDrawTab(Tab):
 
     def _elec_center_seg_at(self, ix, iy):
         """Nearest CENTRELINE segment to the click -> (dev, cat, idx, pi, px,
-        py): the click projected between cross-sections ``pi`` and ``pi+1``."""
+        py): the click projected between cross-sections ``pi`` and ``pi+1``.
+
+        A click INSIDE the ribbon counts however far its centreline is: the
+        operator is pointing at the wire, and on a widened lead the centre is
+        further than a grab radius from the edge they clicked. Without that,
+        right-clicking a fat lead offered nothing but "Delete this line"."""
         pick = self._pick_r()
         best = None
-        bestd = pick
-        for dev, cat, idx, poly in self._elec_ribbons():
-            centres, _ = self._elec_recover_centre(poly)
+        bestd = None
+        for dev, cat, idx, poly, centres, _half in self._elec_ribbons():
+            inside = _pt_in_poly((ix, iy), poly)
             for pi in range(len(centres) - 1):
                 ax, ay = float(centres[pi][0]), float(centres[pi][1])
                 bx, by = float(centres[pi + 1][0]), float(centres[pi + 1][1])
@@ -2618,24 +3123,44 @@ class AutoDrawTab(Tab):
                 t = max(0.0, min(1.0, ((ix - ax) * abx + (iy - ay) * aby) / L2))
                 px, py = ax + t * abx, ay + t * aby
                 d = math.hypot(ix - px, iy - py)
-                if d < bestd:
+                if d >= pick and not inside:
+                    continue
+                if bestd is None or d < bestd:
                     bestd = d
                     best = (dev, cat, idx, pi, px, py)
         return best
 
     # -------------------------------------------------------------- the edits
 
+    def _refuse_bare_vertex(self, cat, poly) -> bool:
+        """True (having said so) if ``poly`` is a ribbon, whose vertices are not
+        the operator's to edit one at a time.
+
+        The menu already offers the cross-section ops instead, so this is the
+        backstop, not the gate: inserting a bare vertex is what used to split an
+        offset outline's two sides apart, and no path may do it again."""
+        if self._ribbon_of(cat, poly) is None:
+            return False
+        self._set_status(
+            f"A {self._noun(cat)} is shaped by its cross-sections — use "
+            "'Add/Remove cross-section'", T.AMBER)
+        return True
+
     def _elec_insert_vertex(self, dev, cat, idx, seg_i, x, y):
         np = self._mods["np"]
         seq = self._seq_of(dev, cat)
+        if self._refuse_bare_vertex(cat, seq[idx]):
+            return
         seq[idx] = np.insert(np.asarray(seq[idx], float), seg_i + 1, [x, y],
                              axis=0)
         self._refresh_device(dev)
-        self._set_status(f"Added a vertex to a {cat[:-1]}", T.GREEN)
+        self._set_status(f"Added a vertex to a {self._noun(cat)}", T.GREEN)
 
     def _elec_remove_vertex(self, dev, cat, idx, vi):
         np = self._mods["np"]
         seq = self._seq_of(dev, cat)
+        if self._refuse_bare_vertex(cat, seq[idx]):
+            return
         arr = np.asarray(seq[idx], float)
         if len(arr) <= 3:
             self._set_status("Cannot remove: a poly needs >=3 vertices — use "
@@ -2643,7 +3168,7 @@ class AutoDrawTab(Tab):
             return
         seq[idx] = np.delete(arr, vi, axis=0)
         self._refresh_device(dev)
-        self._set_status(f"Removed a vertex from a {cat[:-1]}", T.GREEN)
+        self._set_status(f"Removed a vertex from a {self._noun(cat)}", T.GREEN)
 
     def _elec_delete_poly(self, dev, cat, idx):
         """Drop one poly (e.g. a stray etch shape). The slot is EMPTIED rather
@@ -2653,7 +3178,7 @@ class AutoDrawTab(Tab):
         seq = self._seq_of(dev, cat)
         seq[idx] = np.empty((0, 2), float)
         self._refresh_device(dev)
-        self._set_status(f"Deleted a {cat[:-1]}", T.GREEN)
+        self._set_status(f"Deleted a {self._noun(cat)}", T.GREEN)
 
     def _elec_insert_center(self, dev, cat, idx, pi, x, y):
         """Add a cross-section at the click, re-offsetting the wire so it keeps
@@ -2661,7 +3186,10 @@ class AutoDrawTab(Tab):
         np = self._mods["np"]
         off = self._mods["offset_polyline"]
         seq = self._seq_of(dev, cat)
-        centres, half = self._elec_recover_centre(seq[idx])
+        model = self._ribbon_of(cat, seq[idx])
+        if model is None:
+            return
+        centres, half = model
         a = centres[pi]
         b = centres[pi + 1]
         ab = b - a
@@ -2676,13 +3204,16 @@ class AutoDrawTab(Tab):
             return
         seq[idx] = np.asarray(newp, float)
         self._refresh_device(dev)
-        self._set_status(f"Added a cross-section to a {cat[:-1]}", T.GREEN)
+        self._set_status(f"Added a cross-section to a {self._noun(cat)}", T.GREEN)
 
     def _elec_remove_center(self, dev, cat, idx, pi):
         np = self._mods["np"]
         off = self._mods["offset_polyline"]
         seq = self._seq_of(dev, cat)
-        centres, half = self._elec_recover_centre(seq[idx])
+        model = self._ribbon_of(cat, seq[idx])
+        if model is None:
+            return
+        centres, half = model
         if len(centres) <= 2:
             self._set_status("Cannot remove: a wire needs >=2 cross-sections",
                              T.AMBER)
@@ -2695,24 +3226,19 @@ class AutoDrawTab(Tab):
             return
         seq[idx] = np.asarray(newp, float)
         self._refresh_device(dev)
-        self._set_status(f"Removed a cross-section from a {cat[:-1]}", T.GREEN)
+        self._set_status(f"Removed a cross-section from a {self._noun(cat)}",
+                         T.GREEN)
 
     # ---------------------------------------------------------- context menu
 
     def _elec_context_actions(self, ix, iy):
-        """Right-click actions for whatever route is under (ix,iy) -> list of
-        (label, callable). Vertex and cross-section actions are offered
-        together — the bench split them across two modal edit modes, but the
-        menu already says which is which."""
+        """Right-click actions for whatever is under (ix,iy) -> [(label, fn)].
+
+        WHICH actions appear is how the menu says what kind of poly this is: a
+        ribbon offers its cross-sections, a plain polygon its vertices, and the
+        two sets never both appear. Offering both on a ribbon — as this menu did
+        until 2026-07-17 — is what let an insert tear its outline in half."""
         acts = []
-        v = self._elec_vertex_at(ix, iy)
-        if v is not None:
-            acts.append(("Remove this vertex",
-                         lambda a=v: self._elec_remove_vertex(*a)))
-        e = self._elec_edge_at(ix, iy)
-        if e is not None:
-            acts.append(("Add vertex here",
-                         lambda a=e: self._elec_insert_vertex(*a)))
         c = self._elec_center_at(ix, iy)
         if c is not None:
             acts.append(("Remove cross-section",
@@ -2721,6 +3247,14 @@ class AutoDrawTab(Tab):
         if s is not None:
             acts.append(("Add cross-section here",
                          lambda a=s: self._elec_insert_center(*a)))
+        v = self._elec_vertex_at(ix, iy)
+        if v is not None:
+            acts.append(("Remove this vertex",
+                         lambda a=v: self._elec_remove_vertex(*a)))
+        e = self._elec_edge_at(ix, iy)
+        if e is not None:
+            acts.append(("Add vertex here",
+                         lambda a=e: self._elec_insert_vertex(*a)))
         p = self._elec_poly_at(ix, iy)
         if p is not None:
             acts.append(("Delete this line",
@@ -2745,16 +3279,20 @@ class AutoDrawTab(Tab):
             menu.grab_release()
 
     def _compute_rich(self, img, ix, iy, pattern, method, P,
-                      obstacles=None, device_pads=None, force=False, tri=None):
+                      obstacles=None, device_pads=None, force=False, tri=None,
+                      outline=None):
         """Route one of the rich generator patterns (fet2/fetn/fet3/hall/hallbar)
         at the click, avoiding ``obstacles`` (other devices' metal) and not
         sharing >1 pad with any ``device_pads`` device. ``force=True`` ignores
         the routing restrictions (overlap / parallel-share / not-enough-outward)
-        and returns a best-effort set for manual correction. ``tri`` is the
-        operator's hand-drawn triangle, which REPLACES the detector. Returns an
-        AutodrawResult-shaped namespace (adding ``channel``/``etch``/``contacts``/
-        ``leads``/``detected``) so overlays, the run strip, and cross-set
-        avoidance can consume it. Runs on a compute thread."""
+        and returns a best-effort set for manual correction. ``tri`` is a target
+        the operator settled on — drawn, or fitted by step 1 and possibly
+        corrected — which REPLACES the detector; ``outline`` is the boundary
+        already traced for it, carried through so a two-step device keeps showing
+        its real material. Returns an AutodrawResult-shaped namespace (adding
+        ``channel``/``etch``/``contacts``/``leads``/``detected``) so overlays, the
+        run strip, and cross-set avoidance can consume it. Runs on a compute
+        thread."""
         np = self._mods["np"]
         io = self._mods["io"]
         gen = self._mods["gen"]
@@ -2791,39 +3329,13 @@ class AutoDrawTab(Tab):
             pads = gen.detect_pads_in_region(src, 0, W, 0, H,
                                              pad_thresh=P["pad_thresh"])
             self._pads_cache = (key, pads)
-        outline = None
-        label = None
-        conf = 0.0
-        if tri is not None:
-            # The operator drew this triangle: it IS the answer, so no detector
-            # runs and no boundary is traced. A flood here could only contradict
-            # what they just said the flake is, and the Targets layer already
-            # draws their shape.
-            v = np.asarray(tri, float)
-        elif method == "opencv":
-            v, outline = self._dl_triangle(img_u8, ix, iy)   # grabCut mask -> triangle + outline
-        elif method == "smart":
-            v, outline, label, conf = self._smart_triangle(img_u8, ix, iy)
-        elif method == "v2":
-            v = self._click_pick(self._mods["pick_triangle_by_click_v2"], img_d, ix, iy)
-        else:
-            v = self._click_pick(self._mods["pick_triangle"], img_d, ix, iy)
-        if v is not None and outline is None and tri is None:
-            # v1/v2 hand back a triangle only — trace the real boundary so the
-            # operator can see how well the routing proxy fits the material.
-            # NOT for a drawn triangle: the flood answers a question the operator
-            # has already answered, and it answers it from the centroid, so on a
-            # flake the detector missed it happily traces whatever IS there — a
-            # contact pad, measured — and draws it as the material.
-            outline = self._trace_outline(img_u8, ix, iy, v)
+        v, outline, label, conf = self._fit_target(img_u8, img_d, ix, iy, method,
+                                                   tri=tri, outline=outline)
         if v is None:
             return SimpleNamespace(
                 ok=False, pads=pads, triangle=None, outline=outline, polys=[], channel=[],
                 etch=[], contacts=[], leads=[], detected=[],
-                label=label, conf=conf,
-                msg=("Nothing selectable at that click — try again"
-                     if method == "smart" else
-                     "No triangle found at that click — try again"))
+                label=label, conf=conf, msg=self._no_target_msg(method))
         d = gen.generate_electrode_polys(
             src, v, pattern=pattern, pads=pads,
             obstacles=obstacles, device_pads=device_pads, force=force,
@@ -2866,6 +3378,25 @@ class AutoDrawTab(Tab):
         self._rebuild_polys(res)
         return res
 
+    def _hold_target(self, res, dev):
+        """Keep this device's triangle as the live target, so its corners stay
+        draggable and Generate re-routes THIS device instead of stacking a
+        second one on the flake."""
+        tri = getattr(res, "triangle", None)
+        if tri is None:
+            self._pending = None
+            return
+        np = self._mods["np"]
+        click = self._last_click
+        if click is None:               # routed without a recorded click (or a
+            c = np.asarray(tri, float).mean(0)      # project reload) -> centroid
+            click = (float(c[0]), float(c[1]))
+        self._pending = {"tri": tri, "outline": getattr(res, "outline", None),
+                         "click": click, "label": getattr(res, "label", None),
+                         "conf": getattr(res, "conf", 0.0), "dev": dev,
+                         "drawn": bool(self._route_meta.get("drawn")),
+                         "moved": False}
+
     def _on_routed(self, res):
         """A route finished: if it succeeded, ADD it to the device set (keeping
         all previous devices); redraw every device."""
@@ -2890,6 +3421,10 @@ class AutoDrawTab(Tab):
             self._devices.append(dev)
             self._design_polys_px = self._all_design_polys()
             self._route_failed = False
+            # The target stays live, now bound to the device it made: its corners
+            # keep their handles, so a shape can be corrected and re-generated
+            # (replacing this device) without re-picking the flake.
+            self._hold_target(res, dev)
             self._update_gate()
             self._record_feedback(
                 "force" if self._route_meta.get("forced") else "accept", dev)
@@ -2996,8 +3531,11 @@ class AutoDrawTab(Tab):
         self._devices = []
         self._result = None
         self._design_polys_px = None
+        self._pending = None            # its device is gone; so is the target
+        self._tdrag = None
         self._repaint()
         self._reset_runstrip()
+        self._update_gate()
         self._set_status("Cleared all devices", T.INK_SECONDARY)
 
     def _enable_step(self, key: str):
