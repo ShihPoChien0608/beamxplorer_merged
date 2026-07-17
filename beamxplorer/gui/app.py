@@ -17,15 +17,11 @@ from typing import Optional
 from . import theme as T
 from . import widgets as W
 from .bridge import Bridge
-from .tabs import (
-    dashboard, motion, camera, jobqueue, autodraw_tab, console,
-)
+from .tabs import control, jobqueue, autodraw_tab, console
 
 
 _TABS = [
-    ("DASHBOARD", dashboard.DashboardTab),
-    ("MOTION", motion.MotionTab),
-    ("CAMERA", camera.CameraTab),
+    ("CONTROL", control.ControlTab),
     ("QUEUE", jobqueue.QueueTab),
     ("AUTODRAW", autodraw_tab.AutoDrawTab),
     ("CONSOLE", console.ConsoleTab),
@@ -115,7 +111,10 @@ class CockpitApp:
         self.nb.pack(fill="both", expand=True)
         self.tabs = {}
         for name, cls in _TABS:
-            frame = ttk.Frame(self.nb, style="TFrame", padding=T.PAD_L)
+            # PAD, not PAD_L: `container` already insets the notebook by PAD_L,
+            # and 32 px of chrome per side is real estate a tab needs back at
+            # the 980 px minimum width (tests/test_gui_layout.py).
+            frame = ttk.Frame(self.nb, style="TFrame", padding=T.PAD)
             self.nb.add(frame, text=name)
             try:
                 view = cls(frame, self)

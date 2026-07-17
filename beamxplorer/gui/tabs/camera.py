@@ -1,4 +1,9 @@
-"""Camera tab: frame viewer + exposure/gain + capture + focus offset.
+"""Camera panel: the live frame viewer, plus exposure/gain, capture, focus.
+
+Mounted by :mod:`beamxplorer.gui.tabs.control` — the viewer is that tab's big
+central panel, while the exposure/capture/focus sections go in a side rail, so
+this is a :class:`~beamxplorer.gui.tabs._base.Panel` (a builder) rather than a
+tab of its own.
 
 The viewer decodes frames with ``tk.PhotoImage(data=<base64 PNG>)`` — Tk
 8.6's native PNG reader, so NO Pillow in the cockpit. The live-poll re-arms
@@ -14,39 +19,38 @@ from tkinter import ttk, filedialog
 
 from .. import theme as T
 from .. import widgets as W
-from ._base import Tab
+from ._base import Panel
 
 
-class CameraTab(Tab):
-    def __init__(self, master, app):
-        super().__init__(master, app)
+# The viewer's floor, not its size: it fills whatever the Control tab gives
+# it. Small enough that the tab still fits the 980x680 minimum window.
+_VIEW_MIN_W = 320
+_VIEW_MIN_H = 240
+
+
+class CameraPanel(Panel):
+    def __init__(self, host):
+        super().__init__(host)
         self._img = None            # keep a ref so Tk doesn't GC the frame
         self._live = False
         self._poll_pending = False
         self._zoom = 1
         self._downsample = 2
 
-        left = ttk.Frame(self, style="TFrame")
-        left.pack(side="left", fill="both", expand=True)
-        right = ttk.Frame(self, style="TFrame")
-        right.pack(side="left", fill="y", padx=(T.PAD_L, 0))
-
-        self._build_viewer(left)
-        self._build_capture(right)
-        self._build_exposure(right)
-        self._build_focus(right)
-
         self.listen("state", self._on_state)
         self.listen("connection", self._on_connection)
 
     # --------------------------------------------------------------- build
 
-    def _build_viewer(self, parent):
-        sec = W.Section(parent, "Live View")
+    def build_viewer(self, parent):
+        sec = W.Section(parent, "Live View",
+                        "Click the view, then WASD / arrows jog the stage",
+                        compact=True)
         sec.pack(fill="both", expand=True)
         self._fps_chip = sec.add_chip("fps", "0.0 fps", T.MUTED)
 
-        wrap = tk.Frame(sec.body, bg=T.GRAPHITE, height=460)
+        wrap = tk.Frame(sec.body, bg=T.GRAPHITE, width=_VIEW_MIN_W,
+                        height=_VIEW_MIN_H)
         wrap.pack(fill="both", expand=True)
         wrap.pack_propagate(False)
         self.canvas = tk.Canvas(wrap, bg=T.GRAPHITE, highlightthickness=0,
@@ -70,9 +74,13 @@ class CameraTab(Tab):
                                     command=self._toggle_poll)
         self._poll_btn.pack(side="left", padx=(T.PAD, 0))
 
-        # zoom + downsample selectors
+        # zoom + downsample + the WASD jog distance
         opts = ttk.Frame(sec.body, style="Card.TFrame")
         opts.pack(fill="x", pady=(T.PAD_S, 0))
+        # Stage step rides with the view controls: it is the WASD jog distance.
+        self._step = W.LabeledField(opts, "Stage step", unit="µm", width=5,
+                                    initial="50", label_width=70)
+        self._step.pack(side="right")
         ttk.Label(opts, text="Zoom", style="Muted.TLabel").pack(side="left")
         self._zoom_var = tk.IntVar(value=1)
         for z in (1, 2, 3):
@@ -90,14 +98,8 @@ class CameraTab(Tab):
                                 side="left", padx=(T.PAD_S, 0))
 
         # Stage navigation: WASD / arrow keys jog the stage by "Stage step".
-        nav = ttk.Frame(sec.body, style="Card.TFrame")
-        nav.pack(fill="x", pady=(T.PAD_S, 0))
-        self._step = W.LabeledField(nav, "Stage step", unit="µm", width=6,
-                                    initial="50")
-        self._step.pack(side="left")
-        ttk.Label(nav, text="WASD / arrow keys move the stage (click the view "
-                  "first)", style="Muted.TLabel").pack(side="left",
-                                                       padx=(T.PAD, 0))
+        # Bound on the CANVAS, never bind_all — these letters drive the stage,
+        # and the AutoDraw workbench binds the same ones to pan its view.
         c = self.canvas
         c.configure(takefocus=True)
         c.bind("<Enter>", lambda e: c.focus_set())
@@ -108,40 +110,44 @@ class CameraTab(Tab):
                                  "d": ("x", 1), "Right": ("x", 1)}.items():
             key = f"<Key-{seq}>" if len(seq) == 1 else f"<{seq}>"
             c.bind(key, lambda e, ax=axis, s=sgn: self._jog_stage(ax, s))
+        return sec
 
-    def _build_capture(self, parent):
-        sec = W.Section(parent, "Capture")
-        sec.pack(fill="x")
+    def build_capture(self, parent):
+        sec = W.Section(parent, "Capture", compact=True)
+        sec.pack(fill="x", pady=(T.PAD_L, 0))
         ttk.Button(sec.body, text="Save Capture…", style="TButton",
                    command=self._capture).pack(fill="x")
         ttk.Label(sec.body,
                   text="Saves the processed capture image (crop, upscale, "
                        "sharpen).", style="Muted.TLabel", wraplength=200,
                   justify="left").pack(anchor="w", pady=(T.PAD_S, 0))
+        return sec
 
-    def _build_exposure(self, parent):
-        sec = W.Section(parent, "Exposure")
+    def build_exposure(self, parent):
+        sec = W.Section(parent, "Exposure", compact=True)
         sec.pack(fill="x", pady=(T.PAD_L, 0))
         self._exp = W.BrandSlider(sec.body, "Exposure", 1, 30000, 2000,
                                   unit="µs", integer=True, reset=2000,
-                                  on_change=self._set_exposure)
+                                  width=180, on_change=self._set_exposure)
         self._exp.pack(fill="x")
         self._gain = W.BrandSlider(sec.body, "Gain", 0, 500, 120,
-                                   integer=True, reset=120,
+                                   integer=True, reset=120, width=180,
                                    on_change=self._set_gain)
         self._gain.pack(fill="x", pady=(T.PAD, 0))
         ttk.Button(sec.body, text="Auto Exposure", style="Ghost.TButton",
                    command=self._auto_exposure).pack(anchor="w",
                                                      pady=(T.PAD, 0))
+        return sec
 
-    def _build_focus(self, parent):
-        sec = W.Section(parent, "Focus")
+    def build_focus(self, parent):
+        sec = W.Section(parent, "Focus", compact=True)
         sec.pack(fill="x", pady=(T.PAD_L, 0))
         self._focus_val = W.MonoValue(sec.body, "offset to focus", "--", "µm")
         self._focus_val.pack(anchor="w")
         ttk.Button(sec.body, text="Measure Offset", style="Ghost.TButton",
                    command=self._measure_focus).pack(anchor="w",
                                                      pady=(T.PAD, 0))
+        return sec
 
     # -------------------------------------------------------------- live
 
@@ -197,12 +203,19 @@ class CameraTab(Tab):
             img = img.zoom(self._zoom, self._zoom)
         self._img = img
         self.canvas.delete("frame")
-        self.canvas.create_image(0, 0, anchor="nw", image=img, tags="frame")
-        self.canvas.configure(scrollregion=(0, 0, img.width(), img.height()))
+        # Centre the frame in the viewer. On the Control tab the canvas is far
+        # larger than a downsampled frame, and pinning it to the top-left left
+        # the picture in a corner of its own panel. Clamped at 0 so a zoomed
+        # frame bigger than the canvas still starts at the origin instead of
+        # hanging off the top-left where nothing can reach it.
+        x = max(0, (self.canvas.winfo_width() - img.width()) // 2)
+        y = max(0, (self.canvas.winfo_height() - img.height()) // 2)
+        self.canvas.create_image(x, y, anchor="nw", image=img, tags="frame")
+        self.canvas.configure(scrollregion=self.canvas.bbox("frame"))
         self.canvas.delete(self._placeholder)
         # re-arm the poll AFTER the frame renders (no overlap)
         if self._poll_pending and self._live:
-            self.after(600, self._grab_once)
+            self.after_alive(600, self._grab_once)
 
     def _apply_zoom(self):
         self._zoom = int(self._zoom_var.get())

@@ -3,9 +3,9 @@
 A single package that combines two things that used to live in separate repos:
 
 1. **`beamxplorer`** — the Python client for the BeamXplorer / LaserLitho external
-   API, plus the **NANYTE cockpit GUI** (Dashboard / Motion / Camera / Job Queue /
-   AutoDraw workbench / Console). The core client is dependency-free; the GUI is
-   stdlib Tkinter and runs fully offline against a built-in simulator.
+   API, plus the **NANYTE cockpit GUI** (Control / Job Queue / AutoDraw workbench /
+   Console). The core client is dependency-free; the GUI is stdlib Tkinter and runs
+   fully offline against a built-in simulator.
 2. **`beamxplorer.electrodes`** — the **AutoDraw** electrode-routing engine
    (Python port of the MATLAB `dev/Autodraw` R&D): point at a triangular
    2D-material flake, fit the triangle, and auto-route electrodes (fet2 / fetn /

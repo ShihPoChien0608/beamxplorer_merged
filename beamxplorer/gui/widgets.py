@@ -5,6 +5,8 @@ Reusable, brand-consistent building blocks so the tabs stay declarative:
 * :class:`Section`    — white card with a 4 px orange left border, an
   UPPERCASE title, an optional right-aligned chip strip, and a `.body`
   frame to pack content into.
+* :class:`ScrollFrame`— a viewport that scrolls its content instead of
+  letting it clip off the bottom of a small window.
 * :class:`Chip`       — small status pill (coloured dot + label).
 * :class:`MonoValue`  — a captioned IBM-Plex-Mono value (positions, dose).
 * :class:`LabeledField`— label · input · unit grid row with a fixed label
@@ -108,10 +110,17 @@ class Section(ttk.Frame):
     """White card: 4 px orange left border + UPPERCASE title + body frame.
 
     Pack content into `section.body`. `chips=` mounts a right-aligned strip
-    of Chip widgets in the header (returned via `section.chip(name)`)."""
+    of Chip widgets in the header (returned via `section.chip(name)`).
 
-    def __init__(self, master, title: str, subtitle: str = "", **kw):
+    `compact` halves the card's padding. It is for the Control tab's rails,
+    where a card is ~240 px wide and 32 px of horizontal padding is an eighth
+    of the rail; everywhere else the roomy default stands.
+    """
+
+    def __init__(self, master, title: str, subtitle: str = "",
+                 compact: bool = False, **kw):
         super().__init__(master, style="TFrame", **kw)
+        pad = T.PAD if compact else T.PAD_L
         # orange accent bar
         accent = ttk.Frame(self, style="Accent.TFrame", width=T.ACCENT_BAR)
         accent.pack(side="left", fill="y")
@@ -121,7 +130,7 @@ class Section(ttk.Frame):
         self._card = card
 
         header = ttk.Frame(card, style="Card.TFrame")
-        header.pack(fill="x", padx=T.PAD_L, pady=(T.PAD_L, T.PAD))
+        header.pack(fill="x", padx=pad, pady=(pad, T.PAD))
         titles = ttk.Frame(header, style="Card.TFrame")
         titles.pack(side="left")
         ttk.Label(titles, text=title.upper(), style="SectionTitle.TLabel"
@@ -135,8 +144,7 @@ class Section(ttk.Frame):
         self._chips: dict = {}
 
         self.body = ttk.Frame(card, style="Card.TFrame")
-        self.body.pack(fill="both", expand=True,
-                       padx=T.PAD_L, pady=(0, T.PAD_L))
+        self.body.pack(fill="both", expand=True, padx=pad, pady=(0, pad))
 
     def add_chip(self, name: str, text: str = "", color: str = T.MUTED) -> Chip:
         chip = Chip(self._chipstrip, text=text, color=color)
@@ -146,6 +154,127 @@ class Section(ttk.Frame):
 
     def chip(self, name: str) -> Optional[Chip]:
         return self._chips.get(name)
+
+
+# ============================================================== ScrollFrame
+
+class ScrollFrame(ttk.Frame):
+    """A vertically scrolling viewport. Pack content into `.body`.
+
+    The point is the requested HEIGHT: the viewport asks for `height` and NOT
+    for whatever its content needs, so a tall rail of sections scrolls instead
+    of forcing the whole window taller than the screen (or, worse, clipping
+    silently off the bottom — which is what a plain frame does).
+
+    Width is the opposite: the viewport requests `max(width, content)`, because
+    it does NOT scroll sideways. Were width capped, content wider than the rail
+    would be clipped with no scrollbar to reach it — an invisible failure. By
+    requesting its content's width the rail can only ever be too wide for the
+    window, which a layout test can see (tests/test_gui_layout.py).
+
+    When there IS room, `body` is stretched to fill the viewport, so a rail
+    that fits renders exactly as it would unscrolled: no scrollbar, no
+    letterboxing. The scrollbar only appears when content actually overflows.
+
+    The wheel is bound per-widget across the subtree, NEVER with ``bind_all``.
+    A global binding fires for whichever widget holds the pointer, and this
+    app has canvases that bind the wheel themselves (the AutoDraw workbench
+    zooms with it) — so a global handler would scroll the rail *and* zoom the
+    workbench off the same notch. Call :meth:`bind_wheel` after the content is
+    built; widgets added later need another call.
+    """
+
+    def __init__(self, master, width: int = 240, height: int = 120, **kw):
+        super().__init__(master, style="TFrame", **kw)
+        self._min_w = width
+        self._req_w = width
+        self.canvas = tk.Canvas(self, bg=T.BG, highlightthickness=0, bd=0,
+                                width=width, height=height)
+        self._bar = ttk.Scrollbar(self, orient="vertical",
+                                  style="Brand.Vertical.TScrollbar",
+                                  command=self.canvas.yview)
+        self._bar_shown = False
+        self.canvas.configure(yscrollcommand=self._on_yscroll)
+        self.canvas.pack(side="left", fill="both", expand=True)
+
+        self.body = ttk.Frame(self.canvas, style="TFrame")
+        self._win = self.canvas.create_window((0, 0), window=self.body,
+                                              anchor="nw")
+        self._win_w = 0
+        self._win_h = 0
+        self.body.bind("<Configure>", lambda e: self._sync())
+        self.canvas.bind("<Configure>", lambda e: self._sync())
+
+    # ------------------------------------------------------------- geometry
+
+    def _sync(self) -> None:
+        """Size the scrolled window to fill the viewport, or to the content —
+        whichever is larger. Guarded against re-entry: itemconfigure triggers
+        the <Configure> that called us, so writing an unchanged value would
+        loop forever.
+
+        `body.winfo_reqwidth()` is content-driven and does not depend on the
+        width we hand back, so this converges rather than oscillating."""
+        need_w = max(self._min_w, self.body.winfo_reqwidth())
+        if need_w != self._req_w:
+            self._req_w = need_w
+            self.canvas.configure(width=need_w)
+        cw = max(1, self.canvas.winfo_width())
+        ch = max(1, self.canvas.winfo_height())
+        w = max(cw, self.body.winfo_reqwidth())
+        h = max(ch, self.body.winfo_reqheight())
+        if (w, h) != (self._win_w, self._win_h):
+            self._win_w, self._win_h = w, h
+            self.canvas.itemconfigure(self._win, width=w, height=h)
+            self.canvas.configure(scrollregion=(0, 0, w, h))
+
+    def _on_yscroll(self, first: str, last: str) -> None:
+        # Show the scrollbar only while there is something to scroll to.
+        overflow = not (float(first) <= 0.0 and float(last) >= 1.0)
+        if overflow and not self._bar_shown:
+            self._bar.pack(side="right", fill="y")
+            self._bar_shown = True
+        elif not overflow and self._bar_shown:
+            self._bar.pack_forget()
+            self._bar_shown = False
+        self._bar.set(first, last)
+
+    def overflowing(self) -> bool:
+        """True when the content is taller than the viewport (i.e. the user
+        must scroll to reach all of it). The layout test asserts on this."""
+        return self._bar_shown
+
+    # ---------------------------------------------------------------- wheel
+
+    def bind_wheel(self, widget=None) -> None:
+        """Bind the wheel on `widget` (default `.body`) and every descendant."""
+        w = self.body if widget is None else widget
+        self._bind_one(w)
+        for child in w.winfo_children():
+            self.bind_wheel(child)
+        if widget is None:
+            self._bind_one(self.canvas)
+
+    def _bind_one(self, w) -> None:
+        # add="+" so a widget with its own wheel behaviour keeps it.
+        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            try:
+                w.bind(seq, self._on_wheel, add="+")
+            except tk.TclError:
+                pass
+
+    def _on_wheel(self, event):
+        if not self._bar_shown:
+            return None                  # nothing to scroll; leave the event
+        num = getattr(event, "num", None)
+        if num == 4:
+            delta = -1
+        elif num == 5:
+            delta = 1
+        else:
+            delta = -1 if getattr(event, "delta", 0) > 0 else 1
+        self.canvas.yview_scroll(delta, "units")
+        return "break"
 
 
 # =============================================================== MonoValue
@@ -181,12 +310,19 @@ _LABEL_MIN = 110
 
 class LabeledField(ttk.Frame):
     """One grid row: [label][entry/widget][unit]. The label column is a
-    fixed min-width so rows line up across the whole cockpit."""
+    fixed min-width so rows line up across the whole cockpit.
+
+    `label_width` overrides that min-width for a field that sits inline in a
+    control strip rather than in a column of stacked fields — there is nothing
+    to line up with there, and the default column just wastes 110 px.
+    """
 
     def __init__(self, master, label: str, unit: str = "", width: int = 10,
-                 mono: bool = True, initial: str = "", **kw):
+                 mono: bool = True, initial: str = "",
+                 label_width: Optional[int] = None, **kw):
         super().__init__(master, style="Card.TFrame", **kw)
-        self.columnconfigure(0, minsize=_LABEL_MIN)
+        self.columnconfigure(
+            0, minsize=_LABEL_MIN if label_width is None else label_width)
         ttk.Label(self, text=label, style="Secondary.TLabel"
                   ).grid(row=0, column=0, sticky="w", pady=T.PAD_S)
         self.var = tk.StringVar(value=initial)
@@ -345,9 +481,15 @@ class BrandSlider(ttk.Frame):
 # ================================================================= JogPad
 
 class JogPad(ttk.Frame):
-    """X/Y/Z jog cluster + step selector. on_jog(axis, delta) per press."""
+    """X/Y/Z jog cluster + step selector. on_jog(axis, delta) per press.
+
+    `_BTN_W` is sized so the whole pad fits a Control-tab rail: the labels are
+    3 characters ("X +"), so a wider button buys nothing and the pad is the
+    widest thing in the rail — see tabs/control.py `_RAIL_W`.
+    """
 
     _STEPS = (0.1, 1.0, 10.0, 100.0, 1000.0)
+    _BTN_W = 4
 
     def __init__(self, master, on_jog: Callable[[str, float], None],
                  default_step: float = 10.0, **kw):
@@ -375,18 +517,20 @@ class JogPad(ttk.Frame):
         self._btn(grid, "X +", 1, 2, "x", +1)
         self._btn(grid, "Y -", 2, 1, "y", -1)
         zcol = ttk.Frame(grid, style="Card.TFrame")
-        zcol.grid(row=0, column=3, rowspan=3, padx=(T.PAD_L, 0))
+        zcol.grid(row=0, column=3, rowspan=3, padx=(T.PAD, 0))
         ttk.Label(zcol, text="Z", style="Muted.TLabel").pack()
         self._zbtn(zcol, "Z +", "z", +1)
         self._zbtn(zcol, "Z -", "z", -1)
 
     def _btn(self, parent, text, r, c, axis, sign):
-        b = ttk.Button(parent, text=text, width=6, style="Ghost.TButton",
+        b = ttk.Button(parent, text=text, width=self._BTN_W,
+                       style="Ghost.TButton",
                        command=lambda: self._fire(axis, sign))
         b.grid(row=r, column=c, padx=2, pady=2, sticky="nsew")
 
     def _zbtn(self, parent, text, axis, sign):
-        b = ttk.Button(parent, text=text, width=6, style="Ghost.TButton",
+        b = ttk.Button(parent, text=text, width=self._BTN_W,
+                       style="Ghost.TButton",
                        command=lambda: self._fire(axis, sign))
         b.pack(pady=2)
 
