@@ -139,3 +139,44 @@ def test_the_click_ceiling_is_small_against_the_crop():
     click window, or it is decorative."""
     from beamxplorer.gui.tabs.autodraw_tab import _CLICK_WIN, _SMART_MAX_AREA_PX
     assert _SMART_MAX_AREA_PX < 0.25 * (2 * _CLICK_WIN) ** 2
+
+
+# ------------------------------------- the click path's equilateral gate
+
+def test_the_click_picker_rejects_a_sliver_fit():
+    """The batch detector has gated on interior angles [37,83] since the V2
+    tuning that took precision 46%->65% — it is what rejects sliver / merged-clump
+    / grid-cross-spanning fits. The CLICK picker never had it, so it accepted
+    them and handed them to the router as a device.
+
+    score/residual cannot see this: a three-line fit across two touching flakes
+    is a GOOD fit to the WRONG object. Shape is what disagrees.
+    """
+    from beamxplorer.electrodes import triangles_v2 as T2
+
+    # A long thin bar: any triangle fitted to it is a sliver.
+    img = np.full((300, 300), 0.85)
+    # 60 x 200 bar. Measured: the ungated picker fits it with interior angles
+    # [0, 90, 90] -- a perfectly degenerate sliver, and a HIGH-scoring fit, which
+    # is the point: score/residual are happy, the shape is nonsense.
+    img[120:180, 60:260] = 0.35
+    seed = (150, 150)
+    loose = T2.pick_triangle_by_click_v2(img, seed, angle_min=0, angle_max=180)
+    gated = T2.pick_triangle_by_click_v2(img, seed)
+    if loose is None:
+        pytest.skip("fixture produced no fit even ungated — proves nothing")
+    ang = T2._interior_angles_deg(np.asarray(loose, float))
+    assert not np.all((ang > 37) & (ang < 83)), (
+        f"fixture fit is equilateral {np.round(ang)} — not a sliver")
+    assert gated is None, (
+        f"the gate passed a sliver with angles {np.round(ang)}")
+
+
+def test_the_click_gate_matches_the_batch_gate():
+    """Same band, or the two paths disagree about what a flake is."""
+    import inspect
+    from beamxplorer.electrodes import triangles_v2 as T2
+    click = inspect.signature(T2.pick_triangle_by_click_v2).parameters
+    batch = inspect.signature(T2.detect_material_triangles_v2).parameters
+    assert click["angle_min"].default == batch["angle_min"].default
+    assert click["angle_max"].default == batch["angle_max"].default

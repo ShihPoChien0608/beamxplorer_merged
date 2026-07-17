@@ -655,10 +655,21 @@ def _triangle_contrast_ok(img_d, v, substrate_i, min_contrast):
 def pick_triangle_by_click_v2(img_d, click_xy, *, tolerance_frac=0.35,
                               tol_min=0.02, tol_max=0.15, ring_radii=(80, 200),
                               grid_thresh=0.80, min_area=30, min_score=0.55,
-                              max_residual=3.5):
+                              max_residual=3.5, angle_min=37.0, angle_max=83.0):
     """Click-targeted region-grow + robust triangle fit
     (``v2_pickTriangleByClick``). Returns a ``3x2`` ``[x,y]`` vertex array or
-    ``None``."""
+    ``None``.
+
+    ``angle_min``/``angle_max`` are the same **equilateral gate** the batch
+    detector applies (:func:`detect_material_triangles_v2`): every interior angle
+    must fall inside the band, which rejects the sliver / merged-clump /
+    grid-cross-spanning fits that ``score`` and ``residual`` alone let through —
+    a three-line fit over two touching flakes is a *good* fit to the wrong
+    object, so fit quality cannot see it. The batch path has had this gate since
+    the V2 tuning that took precision 46% -> 65%; the click path never did, and
+    on a dense map it accepted merged clumps and handed them to the router as a
+    device. Set ``angle_min=0, angle_max=180`` to disable.
+    """
     img_d = np.asarray(img_d, float)
     rows, cols = img_d.shape
     cx = int(round(click_xy[0]))
@@ -726,5 +737,12 @@ def pick_triangle_by_click_v2(img_d, click_xy, *, tolerance_frac=0.35,
     if v_local is None:
         return None
     if score < min_score or residual > max_residual:
+        return None
+    # The equilateral gate, same band the batch detector uses. It has to come
+    # AFTER the fit and it cannot be folded into score/residual: a merged clump
+    # of two touching flakes yields a high-scoring, low-residual fit -- to the
+    # wrong object. Shape is what disagrees, not fit quality.
+    ang = _interior_angles_deg(v_local)
+    if not np.all((ang > angle_min) & (ang < angle_max)):
         return None
     return v_local + np.array([c1, r1], float)
