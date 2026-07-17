@@ -15,7 +15,7 @@ discriminator: material = high grey spread + irregular; pad = bright + square + 
 Feeds the same folder-per-class dataset as ``smartselect.save_to_dataset``.
 
 Dependency-free: numpy / scipy / scikit-image / Pillow. Never loads the full ~129 MP frame --
-detection runs on a memory-bounded downscaled read via ``recognize.open_source().region(step=)``.
+detection runs on a memory-bounded downscaled read via ``imsource.open_source().region(step=)``.
 """
 from __future__ import annotations
 
@@ -467,11 +467,11 @@ def run_census(pairs, out_dir, *, k=6, target_mp=5.0, names=None, dataset_dir=No
     cluster-exemplar montage, write a manifest, and (if ``names`` + ``dataset_dir`` given)
     apply the labels to the dataset. Returns ``(all_records, rows, proposed_names)``."""
     out = Path(out_dir); out.mkdir(parents=True, exist_ok=True)
-    import recognize as R
-    per_map = {}
+    from . import imsource                       # the reader lives in the engine: no reaching up
+    per_map = {}                                 # into the recognize front-end just to read a BMP
     all_records = []
     for name, path in pairs:
-        src = R.open_source(path)
+        src = imsource.open_source(path)
         recs, img, labels, step = census_image(src, name, target_mp=target_mp, **seg_kw)
         per_map[name] = (img, labels)
         all_records.extend(recs)
