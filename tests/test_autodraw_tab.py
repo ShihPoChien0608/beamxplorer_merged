@@ -26,6 +26,7 @@ import pytest
 
 from beamxplorer.electrodes import generate as gen
 from beamxplorer.electrodes import gdsexport as gx
+from beamxplorer.electrodes import geometry as gy
 from beamxplorer.electrodes import pipeline
 
 
@@ -111,6 +112,9 @@ def tab(cockpit):
     # the pick, the modes and the gate leak between tests too
     t._last_click = None
     t._last_tri = None
+    t._pending = None
+    t._tdrag = None
+    t._edrag = None
     t._route_failed = False
     t._route_meta = {}
     t._draw = False
@@ -118,6 +122,8 @@ def tab(cockpit):
     t._draw_var.set(False)
     t._edit = False
     t._edit_var.set(False)
+    t._one_step_var.set(False)          # two-step is the default
+    t._scan_sec.set_open(False)         # collapsed, as it is built
     t._update_gate()
     t._restore_layers([{k: lay[k] for k in ("key", "color", "visible",
                                             "gds_num")}
@@ -145,6 +151,11 @@ def _pump(root, pred, timeout=30.0, what=""):
 
 def _sq(x, y, s=8.0):
     return np.array([[x, y], [x + s, y], [x + s, y + s], [x, y + s]], float)
+
+
+#: A target triangle, well clear of the 200x200 test frame's edges. Its shortest
+#: edge is 30 px, which matters to the corner-grab cap (see _target_vertex_at).
+_TRI = ((60.0, 60.0), (90.0, 60.0), (75.0, 90.0))
 
 
 def _device(tab, edited=True):
@@ -180,6 +191,218 @@ def _no_dialogs(tab, monkeypatch, path, confirm=True):
     monkeypatch.setattr(ADT.W, "confirm",
                         lambda *a, **k: (asked.append(a[1]), confirm)[1])
     return asked
+
+
+# ------------------------------------------------- route ribbons (the edit model)
+
+#: A lead's centreline: four cross-sections in a straight run, which is what the
+#: router actually emits. Two would be too few to braid.
+_LEAD_CL = [(10.0, 20.0), (30.0, 20.0), (50.0, 20.0), (70.0, 20.0)]
+
+
+def _ribbon(centreline, half=3.0):
+    """A lead built exactly the way the engine builds one: a centreline offset
+    into a 2N-vertex outline by the engine's OWN offset_polyline. A hand-written
+    polygon would prove nothing about the shapes this code really sees."""
+    return np.asarray(gy.offset_polyline(np.asarray(centreline, float), half),
+                      float)
+
+
+def _place_ribbon(tab, edited=False):
+    """A placed device whose single lead is a real offset ribbon."""
+    res = SimpleNamespace(
+        ok=True, pads=[], polys=[], channel=[], etch=[], exposure=[],
+        triangle=np.array([[60.0, 60.0], [90.0, 60.0], [75.0, 90.0]]),
+        outline=None, contacts=[], leads=[_ribbon(_LEAD_CL)],
+        padrects=[], detected=[], msg="")
+    tab._rebuild_polys(res)
+    dev = {"res": res, "obst": [], "padc": [], "edited": edited, "eparams": {},
+           "epattern": "fet2", "forced": False}
+    tab._rebuild_obst(dev)
+    tab._devices = [dev]
+    tab._design_polys_px = tab._all_design_polys()
+    return dev
+
+
+def _handles(tab, cat):
+    return [h for h in tab._edit_handles() if h[1] == cat]
+
+
+def _add_action(tab, x, y):
+    """The insert the right-click menu offers there -> (label, callable).
+
+    Deliberately takes whatever the menu puts FIRST rather than asking for one
+    by name: the bug was the menu offering the operator an edit that corrupts
+    the thing they clicked, so the test has to be able to pick the wrong one."""
+    for label, fn in tab._elec_context_actions(x, y):
+        if label.startswith("Add"):
+            return label, fn
+    raise AssertionError(f"no insert offered at ({x}, {y})")
+
+
+def _is_simple(poly) -> bool:
+    """True if the closed polygon does not cross itself.
+
+    A braid IS a self-intersection: the ribbon's two sides swap over, so an edge
+    of one chain crosses an edge of the other. Uses the ENGINE's own segment
+    test, so "crossing" means here what it means to the router. Edges that share
+    a vertex are skipped — they touch by construction.
+    """
+    p = np.asarray(poly, float)
+    n = len(p)
+    for i in range(n):
+        for j in range(i + 1, n):
+            if (i + 1) % n == j or (j + 1) % n == i:
+                continue
+            if gy._segments_intersect(p[i], p[(i + 1) % n],
+                                      p[j], p[(j + 1) % n]):
+                return False
+    return True
+
+
+def test_the_self_intersection_check_can_tell_the_two_apart():
+    """The braid guard is only worth having if it can see a braid."""
+    assert _is_simple([(0, 0), (10, 0), (10, 10), (0, 10)])
+    assert not _is_simple([(0, 0), (10, 10), (10, 0), (0, 10)])      # bowtie
+    assert _is_simple(_ribbon(_LEAD_CL))
+
+
+# ---------------------------------------- one model for a ribbon: bugs 6 and 7
+#
+# Both bugs were one root cause: two vertex-edit systems over one array, with
+# incompatible invariants. The drag side read a lead as an offset outline whose
+# centre `ci` is the midpoint of vertex `ci` and vertex `m-1-ci`, and skipped any
+# poly with an odd vertex count. The menu side offered `np.insert` of ONE vertex
+# into that same array — so the count went odd (every handle vanished, and a
+# second insert brought them back) and the pairing was destroyed (the next drag
+# moved two unrelated vertices together, and the ribbon crossed itself).
+
+def test_a_lead_is_never_offered_a_bare_vertex_edit(tab):
+    """The root cause, where it started: the menu offered a lead BOTH a
+    bare-vertex insert and a cross-section insert. Only one of them can be right
+    — a lead is metal laid down by offsetting a centreline, so a vertex on it has
+    no side to belong to and no width to keep."""
+    _place_ribbon(tab)
+    labels = [l for l, _fn in tab._elec_context_actions(20.0, 20.0)]
+    assert "Add cross-section here" in labels, \
+        f"a lead must be editable by cross-section; got {labels}"
+    assert "Add vertex here" not in labels, \
+        "the menu still offers the edit that tears a lead's outline in half"
+    assert "Remove this vertex" not in labels
+
+
+def test_adding_a_vertex_to_a_lead_keeps_its_handles(tab):
+    """Bug 6: right-click 'Add vertex here' on a lead made every drag handle on
+    it DISAPPEAR, and clicking it a second time brought them back."""
+    _place_ribbon(tab)
+    before = len(_handles(tab, "leads"))
+    assert before == len(_LEAD_CL), "a handle per cross-section, to begin with"
+
+    label, fn = _add_action(tab, 20.0, 20.0)        # between two cross-sections
+    fn()
+    after = len(_handles(tab, "leads"))
+    assert after == before + 1, \
+        f"{label!r} left the lead with {after} handles, not {before + 1}"
+
+
+def test_dragging_a_lead_handle_never_braids_the_ribbon(tab):
+    """Bug 7: dragging a vertex made the lead BRAID — the ribbon crossed itself,
+    which on a mask is a short.
+
+    The ribbon is rebuilt from its centreline through offset_polyline after every
+    edit now, so its two sides are two sides by construction and no drag can swap
+    them over."""
+    dev = _place_ribbon(tab)
+    _add_action(tab, 20.0, 20.0)[1]()
+
+    tab._edit = True
+    hit = tab._edit_hit(20.0, 20.0)
+    assert hit is not None, "the inserted cross-section is not draggable"
+    assert hit["kind"] == "centre" and hit["cat"] == "leads"
+    tab._edit_move(hit, 20.0, 45.0)                 # far off the original line
+
+    poly = dev["res"].leads[0]
+    assert len(poly) % 2 == 0, "a rebuilt ribbon always has two sides"
+    assert _is_simple(poly), "the lead braided: its outline crosses itself"
+
+
+def test_every_handle_of_a_lead_survives_being_dragged_away(tab):
+    """The invariant behind bug 7, over the whole ribbon rather than one vertex:
+    no single drag of any cross-section may leave the outline crossing itself."""
+    for k in range(len(_LEAD_CL)):
+        dev = _place_ribbon(tab)
+        tab._edit = True
+        cx, cy = _LEAD_CL[k]
+        hit = tab._edit_hit(cx, cy)
+        assert hit is not None, f"cross-section {k} has no handle"
+        tab._edit_move(hit, cx + 12.0, cy + 28.0)
+        assert _is_simple(dev["res"].leads[0]), \
+            f"dragging cross-section {k} braided the lead"
+
+
+def test_a_bare_vertex_insert_is_refused_on_a_lead(tab):
+    """The backstop behind the menu. This is the call that used to tear the two
+    sides apart, so it has to refuse even when reached directly — otherwise the
+    invariant holds only as long as every caller remembers it."""
+    dev = _place_ribbon(tab)
+    before = np.array(dev["res"].leads[0], float)
+    assert tab._elec_edge_at(20.0, 23.0) is None, \
+        "a lead's edge is not a plain-polygon edge to insert into"
+
+    tab._elec_insert_vertex(dev, "leads", 0, 0, 20.0, 23.0)
+    assert np.allclose(dev["res"].leads[0], before), \
+        "a bare vertex went into a lead — its outline no longer has two sides"
+    assert _handles(tab, "leads"), "the lead lost its handles"
+
+
+def test_a_dragged_lead_keeps_its_width(tab):
+    """What the centreline model is FOR: the half-widths are carried through the
+    rebuild, so correcting a route's path never quietly re-sizes the metal."""
+    dev = _place_ribbon(tab)
+    tab._edit = True
+    _, half_before = tab._elec_recover_centre(dev["res"].leads[0])
+    tab._edit_move(tab._edit_hit(30.0, 20.0), 34.0, 33.0)
+    _, half_after = tab._elec_recover_centre(dev["res"].leads[0])
+    assert np.allclose(half_before, half_after), "the lead changed width"
+
+
+def test_a_tapered_lead_stays_tapered_through_an_edit(tab):
+    """offset_polyline takes a PER-VERTEX half-width, and the widened lead the
+    generator emits (wide_mult) is exactly that. Rebuilding with a scalar would
+    silently square off every taper on the chip."""
+    dev = _place_ribbon(tab)
+    taper = np.array([2.0, 3.0, 5.0, 9.0])
+    dev["res"].leads[0] = np.asarray(
+        gy.offset_polyline(np.asarray(_LEAD_CL, float), taper), float)
+    tab._rebuild_polys(dev["res"])
+    tab._edit = True
+    tab._edit_move(tab._edit_hit(30.0, 20.0), 30.0, 26.0)
+    _, half_after = tab._elec_recover_centre(dev["res"].leads[0])
+    assert np.allclose(half_after, taper), "the taper was flattened by an edit"
+
+
+def test_a_plain_polygon_is_still_edited_vertex_by_vertex(tab):
+    """The other half of the model. An etch shape has no centreline to recover,
+    so its handles are its own vertices and the menu offers vertex edits."""
+    dev = _place(tab, edited=False)
+    labels = [l for l, _fn in tab._elec_context_actions(44.0, 40.0)]
+    assert "Add vertex here" in labels, f"got {labels}"
+    assert "Add cross-section here" not in labels
+    kinds = {h[3] for h in tab._edit_handles() if h[1] == "etch"}
+    assert kinds == {"vertex"}
+
+
+def test_an_odd_lead_from_an_older_build_still_has_handles(tab):
+    """A project saved after the old bare insert holds a lead with an ODD vertex
+    count, which no offset_polyline output ever has. There is no centreline to
+    recover from it, so it degrades to plain vertex editing — the one thing it
+    must not do is what it used to do, which is silently lose every handle."""
+    dev = _place_ribbon(tab)
+    dev["res"].leads[0] = np.insert(dev["res"].leads[0], 1, [20.0, 26.0], axis=0)
+    handles = _handles(tab, "leads")
+    assert handles, "an odd lead lost its handles again"
+    assert {h[3] for h in handles} == {"vertex"}, \
+        "an odd lead cannot be read as a centreline and must not pretend to be"
 
 
 # -------------------------------------------- load redraws, it does NOT re-route
@@ -342,10 +565,88 @@ def test_a_structural_edit_marks_the_device_edited(tab):
     """dev['edited'] is what the guards key on, so every geometry change has to
     set it — including the right-click ones, not just drags."""
     dev = _place(tab, edited=False)
-    e = tab._elec_edge_at(24.0, 20.0)
+    e = tab._elec_edge_at(34.0, 30.0)                   # an edge of the channel
     assert e is not None
     tab._elec_insert_vertex(*e)
     assert dev["edited"] is True
+
+
+def test_a_cross_section_edit_marks_the_device_edited(tab):
+    """The same guard on the ribbon half of the model: a lead is edited through
+    its cross-sections, and that is a geometry change like any other."""
+    dev = _place(tab, edited=False)
+    s = tab._elec_center_seg_at(24.0, 24.0)             # the lead's centreline
+    assert s is not None
+    tab._elec_insert_center(*s)
+    assert dev["edited"] is True
+
+
+# ------------------------------------------------------------------- layout
+#
+# The workbench canvas only grows if it is ALONE in the left column: a sibling
+# section there competes with it for height and takes whatever it asks for.
+# Frame Source and Scan & Stitch used to sit in that stack, and held the canvas
+# at its bare request on a 1080p screen — measured at 1728x972 (what the cockpit
+# opens at on 1920x1080): 1298x380, a 3.42:1 letterbox strip. With the source
+# moved to a toolbar row inside the workbench and Scan & Stitch collapsed into
+# the side column: 1236x632, a 1.96:1 view with 66% more area.
+#
+# These are structural rather than pixel assertions on purpose: the cockpit
+# fixture is withdrawn (so nothing has a true size) and a second Tk root in one
+# process is flaky. The structure is what regressed, and what has to hold.
+
+def _under(w, ancestor) -> bool:
+    while w is not None:
+        if w is ancestor:
+            return True
+        w = w.master
+    return False
+
+
+def test_the_workbench_column_holds_nothing_but_the_workbench(tab):
+    """Anything packed beside the canvas is height the canvas does not get."""
+    left = tab._wb_sec.master
+    kids = left.winfo_children()
+    assert kids == [tab._wb_sec], \
+        f"something else is sharing the canvas's column: {kids}"
+
+
+def test_the_frame_source_is_a_toolbar_over_the_view(tab):
+    """It is one row of controls; as its own Section it cost ~120 px of canvas."""
+    assert _under(tab._upp, tab._wb_sec), "the scale field left the workbench"
+    assert _under(tab._grab_btn, tab._wb_sec)
+    assert _under(tab._open_btn, tab._wb_sec)
+
+
+def test_the_side_column_scrolls(tab):
+    """Stacked, the side sections are ~1130 px against the ~790 a 1080p window
+    leaves. Before it scrolled, the Run Strip's last step sat below the window —
+    and a step that cannot be reached is a step that does not exist."""
+    for name, w in (("Generate", tab._gen_btn),
+                    ("Expose", tab._steps["expose"]),
+                    ("Scan Chip", tab._scan_btn)):
+        assert _under(w, tab._side.body), f"{name} is outside the scroller"
+
+
+def test_scan_and_stitch_starts_collapsed_and_still_works(tab, cockpit):
+    """A chip is scanned once at the start of a session and the panel charged the
+    canvas ~200 px for the rest of it. Collapsed is not the same as gone."""
+    app, root = cockpit
+    # The panel's BODY is what folds. A descendant's own manager cannot see it:
+    # `_scan_btn` stays packed into its row whether or not that row's section is.
+    body = tab._scan_sec.body
+    assert not tab._scan_sec.is_open(), "Scan & Stitch is open by default again"
+    assert not body.winfo_manager(), "a collapsed panel still takes its height"
+
+    tab._scan_sec.set_open(True)
+    root.update()
+    assert body.winfo_manager(), "opening Scan & Stitch showed nothing"
+    assert tab._scan_btn.winfo_manager() and tab._calib.winfo_manager(), \
+        "Scan & Stitch opened empty"
+
+    tab._scan_sec.set_open(False)
+    root.update()
+    assert not body.winfo_manager()
 
 
 # ---------------------------------------------------------------- layers
@@ -571,14 +872,32 @@ def test_every_kwarg_the_tab_sends_exists_on_the_generator(tab):
 
 def test_settings_stay_off_the_main_panel(tab, cockpit):
     """The panel keeps what is tuned per flake; everything else lives behind
-    Settings."""
+    Settings.
+
+    Asks the geometry MANAGER, not `winfo_ismapped`. The cockpit fixture's root
+    is withdrawn, and under a withdrawn toplevel ismapped is 0 for every widget
+    whatever its state — so this guard used to pass no matter what was on the
+    panel, which is the one thing a guard must never do.
+    """
     app, root = cockpit
     for _label, code in tab._patterns:
         _set_pattern(tab, code)
         root.update()
         for row in tab._settings_rows:
-            assert not row[0].winfo_ismapped(), \
+            assert not row[0].winfo_manager(), \
                 f"{row[2]} is on the panel for {code}"
+
+
+def test_the_panel_shows_the_params_that_do_apply(tab, cockpit):
+    """The other half of the claim above: a guard that only ever checks things
+    are absent is satisfied by a panel with nothing on it at all."""
+    app, root = cockpit
+    _set_pattern(tab, "fetn")
+    root.update()
+    shown = [w for w, pats in tab._param_rows if w.winfo_manager()]
+    assert tab._wire in shown and tab._nterm in shown, \
+        "the N-term FET panel is missing the params it is tuned by"
+    assert tab._hallpairs not in shown, "Hall pairs is not an N-term FET param"
 
 
 # --- the click path must be handed a BOUNDED CROP, and the pad floor must not
@@ -820,12 +1139,203 @@ def test_a_new_frame_drops_the_pick(tab, cockpit):
     app, root = cockpit
     tab._last_click = (10.0, 10.0)
     tab._last_tri = np.array([[1.0, 1.0], [2.0, 1.0], [1.5, 2.0]])
+    _pend(tab)
     tab._route_failed = True
     tab._set_image(np.zeros((120, 120), np.uint8))
     root.update()
     assert tab._last_click is None and tab._last_tri is None
+    assert tab._pending is None, "the target still points into the old frame"
+    assert not tab.canvas.find_withtag("pend"), "the old target is still drawn"
     assert tab._gen_btn.instate(["disabled"])
     assert tab._force_btn.instate(["disabled"])
+
+
+# ------------------------------------------------------- two-step generation
+#
+# A click fits a TARGET and draws it; Generate turns that target into metal.
+# Routing on the click reads as faster and is, right up until the detector fits
+# the wrong shape — the case the draw tool and Force both exist for — and then
+# the route was wasted work on a proxy that had to be thrown away anyway.
+
+def _pend(tab, tri=_TRI, outline=None, click=(75.0, 70.0)):
+    """The state a two-step click leaves behind, without running a detector."""
+    tab._target_picked(click[0], click[1], "v2",
+                       (np.array(tri, float), outline, None, 0.0))
+    return tab._pending
+
+
+def test_a_click_fits_a_target_instead_of_routing_it(tab, monkeypatch):
+    """The headline default."""
+    routed, picked = [], []
+    monkeypatch.setattr(tab, "_do_route", lambda *a, **k: routed.append(a))
+    monkeypatch.setattr(tab, "_pick_target", lambda ix, iy: picked.append((ix, iy)))
+    tab._route(120.0, 120.0)
+    assert picked == [(120.0, 120.0)], "the click never reached the fitter"
+    assert routed == [], "the click routed; two-step is not the default"
+
+
+def test_one_step_routes_on_the_click(tab, monkeypatch):
+    """The way out, for anyone whose flakes the detector gets right first time."""
+    routed = []
+    monkeypatch.setattr(tab, "_do_route",
+                        lambda ix, iy, force=False, tri=None, **k:
+                        routed.append((ix, iy, tri)))
+    tab._one_step_var.set(True)
+    tab._route(120.0, 120.0)
+    assert routed == [(120.0, 120.0, None)], \
+        "one-step must route on the click and let the detector pick"
+
+
+def test_a_two_step_click_fits_through_the_compute_thread(tab, cockpit,
+                                                          monkeypatch):
+    """Step 1 fits on a compute thread and comes back through the bridge. That
+    hand-off is the one link the stubbed tests above cannot see, and a click that
+    never produces a target is a workbench that does nothing at all."""
+    app, root = cockpit
+    monkeypatch.setattr(tab, "_fit_target",
+                        lambda *a, **k: (np.array(_TRI, float), None, None, 0.0))
+    tab._route(75.0, 70.0)                          # the real click path
+    _pump(root, lambda: tab._pending is not None, what="the target to be fitted")
+    assert np.allclose(tab._pending["tri"], _TRI)
+    assert tab._pending["click"] == (75.0, 70.0)
+    assert tab._pending["dev"] is None, "step 1 must not bind a device"
+    assert not tab._devices, "the click routed instead of only fitting"
+    assert not tab._gen_btn.instate(["disabled"]), \
+        "a fitted target must leave Generate live"
+
+
+def test_the_legacy_pattern_still_routes_on_the_click(tab, monkeypatch):
+    """Two-step hands the target back as `tri`, and the classic 3-term T refuses
+    a `tri` because it picks its own triangle from the click. So two-step must
+    not apply to it — offering corner handles for a shape it cannot honour would
+    promise a correction that is then silently dropped, and every Generate on the
+    pattern would be refused outright."""
+    routed, picked = [], []
+    monkeypatch.setattr(tab, "_do_route",
+                        lambda ix, iy, force=False, tri=None, **k:
+                        routed.append((ix, iy, tri)))
+    monkeypatch.setattr(tab, "_pick_target", lambda ix, iy: picked.append(1))
+    _set_pattern(tab, "3term")
+    try:
+        tab._route(120.0, 120.0)
+    finally:
+        _set_pattern(tab, "fet2")
+    assert picked == [], "the legacy pattern was offered a target it cannot use"
+    assert routed == [(120.0, 120.0, None)], "the legacy click must still route"
+
+
+def test_the_fitted_target_is_drawn_with_draggable_corners(tab, cockpit):
+    app, root = cockpit
+    _pend(tab)
+    root.update()
+    assert tab.canvas.find_withtag("pend"), "the fitted target is invisible"
+    assert not tab._devices, "step 1 placed a device; it must only fit"
+    for vi, (vx, vy) in enumerate(_TRI):
+        assert tab._target_vertex_at(vx, vy) == vi, f"corner {vi} is not grabbable"
+
+
+def test_generate_routes_the_pending_target(tab, monkeypatch):
+    seen = []
+    monkeypatch.setattr(tab, "_do_route",
+                        lambda ix, iy, force=False, tri=None, **k:
+                        seen.append((ix, iy, tri)))
+    _pend(tab)
+    tab._reroute()                                  # the Generate button / G key
+    assert seen, "Generate did nothing with the fitted target"
+    ix, iy, tri = seen[0]
+    assert (ix, iy) == (75.0, 70.0), "routed somewhere other than the pick"
+    assert np.allclose(tri, _TRI), "Generate re-picked instead of using the fit"
+
+
+def test_dragging_a_target_corner_changes_what_gets_routed(tab, monkeypatch):
+    """The entire point: correct the shape BEFORE paying for a route."""
+    seen = []
+    monkeypatch.setattr(tab, "_do_route",
+                        lambda ix, iy, force=False, tri=None, **k:
+                        seen.append((tri, k.get("drawn"))))
+    _pend(tab)
+    vi = tab._target_vertex_at(60.0, 60.0)
+    assert vi is not None
+    tab._target_move(vi, 40.0, 45.0)
+    assert np.allclose(tab._pending["tri"][vi], (40.0, 45.0))
+
+    tab._reroute()
+    tri, drawn = seen[0]
+    assert np.allclose(tri[vi], (40.0, 45.0)), "the correction was thrown away"
+    assert drawn is True, \
+        "a shape the operator corrected came from them, not from the detector"
+
+
+def test_a_zoomed_out_target_is_clicked_not_grabbed(tab):
+    """auto_pattern's cap, and the reason for it: zoomed out, a flake is a few
+    pixels across and every corner sits within a grab radius of the click. Without
+    the cap a click meant to pick would grab whichever corner was nearest."""
+    _pend(tab, tri=((100.0, 100.0), (104.0, 100.0), (102.0, 104.0)))
+    assert tab._target_vertex_at(102.0, 102.0) is None, \
+        "a click inside a tiny target grabbed a corner instead of picking"
+    assert tab._target_vertex_at(100.0, 100.0) == 0, \
+        "a click right on a corner must still grab it"
+
+
+def test_the_target_overlay_is_not_counted_as_device_metal(tab, cockpit):
+    """It is UI chrome, like the draw overlay: "ov" is what the layer accounting
+    counts, and a target is not metal."""
+    app, root = cockpit
+    for lay in tab._layers:
+        lay["visible"] = False
+    _pend(tab)
+    root.update()
+    assert tab.canvas.find_withtag("pend")
+    assert not tab.canvas.find_withtag("ov")
+    for lay in tab._layers:
+        lay["visible"] = True
+
+
+def test_re_generating_replaces_the_device_it_made(tab, monkeypatch):
+    """The target stays live after Generate so the shape can still be corrected.
+    Routing it again must REPLACE the device it made — two devices on one flake
+    is two overlapping metal sets on the mask."""
+    monkeypatch.setattr(tab, "_record_feedback", lambda *a, **k: None)
+    tab._route_meta = {"eparams": {}, "epattern": "fet2", "forced": False,
+                       "drawn": False}
+    tab._on_routed(_device(tab)["res"])
+    assert len(tab._devices) == 1
+    first = tab._devices[0]
+    assert tab._pending is not None, "the target must stay live after Generate"
+    assert tab._pending["dev"] is first
+
+    seen = []
+    monkeypatch.setattr(tab, "_do_route", lambda *a, **k: seen.append(1))
+    tab._reroute()
+    assert seen, "Generate did not re-route the target"
+    assert first not in tab._devices, "the device it replaced was left behind"
+
+
+def test_removing_a_device_takes_its_target_with_it(tab, monkeypatch):
+    """Clicking a placed flake removes it. Leaving the target behind would leave
+    Generate aimed at a device that no longer exists."""
+    monkeypatch.setattr(tab, "_record_feedback", lambda *a, **k: None)
+    tab._route_meta = {"eparams": {}, "epattern": "fet2", "forced": False}
+    tab._on_routed(_device(tab)["res"])
+    assert tab._pending is not None
+    tab._route(75.0, 70.0)                          # click inside its triangle
+    assert not tab._devices
+    assert tab._pending is None, "the removed device's target is still live"
+
+
+def test_a_two_step_device_keeps_the_outline_traced_for_its_target(tab):
+    """The traced boundary is the evidence of how well the routing proxy fits the
+    material. Step 2 skips the detector, so unless step 1's outline is carried
+    through, every two-step device silently loses the outline a one-step one
+    shows."""
+    tri = np.array([[1250.0, 1250.0], [1450.0, 1250.0], [1350.0, 1450.0]])
+    outline = np.array([[1240.0, 1240.0], [1460.0, 1240.0], [1350.0, 1460.0]])
+    tab._timeout.set("2")
+    res = tab._compute_rich(_pad_frame(), 1350, 1350, "fet2", "v2",
+                            tab._read_params(), tri=tri, outline=outline)
+    tab._timeout.set("10")
+    assert res.outline is not None, "the target's traced boundary was dropped"
+    assert np.allclose(res.outline, outline)
 
 
 # ------------------------------------------------------- the manual draw tool
@@ -837,15 +1347,12 @@ def _draw(tab, *pts):
         tab._draw_add_point(*p)
 
 
-_TRI = ((60.0, 60.0), (90.0, 60.0), (75.0, 90.0))
-
-
 def test_three_clicks_in_draw_mode_route_the_operators_triangle(tab, monkeypatch):
     """The point of the tool: when the detector cannot find the flake, the
     operator outlines it and gets a device anyway."""
     routed = []
     monkeypatch.setattr(tab, "_do_route",
-                        lambda ix, iy, force=False, tri=None:
+                        lambda ix, iy, force=False, tri=None, **k:
                         routed.append((ix, iy, force, tri)))
     _draw(tab, *_TRI[:2])
     assert not routed, "must wait for all three corners"
@@ -867,7 +1374,8 @@ def test_generate_reuses_the_drawn_triangle_instead_of_re_picking(tab,
     failure the operator just worked around."""
     seen = []
     monkeypatch.setattr(tab, "_do_route",
-                        lambda ix, iy, force=False, tri=None: seen.append(tri))
+                        lambda ix, iy, force=False, tri=None, **k:
+                        seen.append(tri))
     _draw(tab, *_TRI)
     seen.clear()
 
@@ -879,8 +1387,17 @@ def test_generate_reuses_the_drawn_triangle_instead_of_re_picking(tab,
     tab._force_route()                              # Force must keep it too
     assert np.allclose(seen[-1], _TRI)
 
+    # A fresh click elsewhere must let the detector pick again. Under two-step
+    # that is _pick_target's job, and the click itself routes nothing.
     seen.clear()
-    tab._route(150.0, 150.0)                        # a fresh click elsewhere
+    picked = []
+    monkeypatch.setattr(tab, "_pick_target", lambda ix, iy: picked.append((ix, iy)))
+    tab._route(150.0, 150.0)
+    assert seen == [], "a bare click routed instead of fitting a target first"
+    assert picked == [(150.0, 150.0)], "the detector never got the fresh click"
+
+    tab._one_step_var.set(True)                     # one-step: the click routes
+    tab._route(150.0, 150.0)
     assert seen == [None], "a bare click must let the detector pick again"
 
 
