@@ -34,11 +34,15 @@ port: `census`, `smartselect`, `gdsexport`, `hallbar`, `coordmap`, `testpattern`
    `avoid_particles=True`. No import smoke test executes it; it raises `ModuleNotFoundError` on a
    user's machine the first time they tick that box.
 
-So verify **statically**: AST-scan `beamxplorer/` + `recognize.py` for absolute `Import`/`ImportFrom`
-of any name in `beamxplorer/electrodes/*.py` (plus `autodraw`), at any nesting depth. Relative
-imports (`level > 0`) are the correct ported form. Do not hand-maintain the forbidden list — derive
-it from the directory, or it rots (an early hand-written list omitted `testpattern` and missed a real
-`import testpattern` in `_gdswrite.py`).
+**`tests/test_standalone.py` is the guard — keep it green.** It checks the invariant two ways,
+neither depending on the environment being clean: an **AST scan** for absolute imports of a ported
+name at any nesting depth (catches the lazy ones), and a **subprocess check** that importing the app
+pulls no ported module into `sys.modules` (catches dynamic imports the AST can't see, and stays
+meaningful even where the name resolves, because it asks whether *we* import it). Relative imports
+(`level > 0`) are the correct ported form. The forbidden list is **derived from the engine
+directory** — never hand-maintain it, or it rots: an early hand-written list omitted `testpattern`
+and missed the real `_gdswrite.py` violation for exactly that reason. Both historical violations are
+verified to fail the test.
 
 ## Commands
 
@@ -53,31 +57,31 @@ run.bat autogen map.bmp --optimize --out overlay.png     REM headless batch
 run.bat electrodes      REM AutoDraw electrode CLI
 ```
 
-### Which venv — they are NOT interchangeable
+### Which venv
 
 | | this repo's `.venv` | `auto_pattern\.venv` |
 |---|---|---|
 | `import autodraw` | **fails** (clean env) ✅ | **succeeds** (editable install) ❌ |
-| `pytest` | absent | present |
-| `cv2` | **absent** ⚠️ | present |
+| `pytest` · `cv2` | present · present | present · present |
 
-- **Run the tests** with `auto_pattern\.venv\Scripts\python.exe`, cwd = this folder,
-  `PYTHONIOENCODING=utf-8`. It has pytest + cv2.
-- **Verify the stand-alone invariant** with this repo's `.venv` (or a static scan). Never with
-  auto_pattern's — it passes by construction.
-- **DO NOT delete `.venv`** (the user runs `run.bat`).
-
-⚠️ **The shipping `.venv` predates the cv2 dependency.** `pyproject.toml`'s `autodraw` extra declares
-`opencv-python>=4.6`, but the existing `.venv` was built before that and `run.bat` only bootstraps
-when `.venv` is missing. So `_imageops.cv2_backend_status()` currently reports `available: False` and
-**every image op silently falls back to the scipy/skimage path** — the fallback is by design and
-correct, just ~20% slower with weaker pad detection. Fix with `pip install -e .[autodraw]` in this
-repo's venv. Check `cv2_backend_status()` before trusting any timing measurement.
+**Prefer this repo's `.venv`** — it is a clean env, so the stand-alone tests there check the real
+thing. auto_pattern's venv also runs the suite green, but it can never fail the invariant (see
+above), so a green run there proves less. **DO NOT delete `.venv`** (the user runs `run.bat`), and do
+not delete `beamxplorer.egg-info` either — it is what makes the editable install resolve.
 
 ```bash
-# tests (186 as of 2026-07-16)
-PYTHONIOENCODING=utf-8 /c/Users/Nanyte/Desktop/auto_pattern/.venv/Scripts/python.exe -m pytest tests/ -q
+# tests (209 as of 2026-07-17)
+PYTHONIOENCODING=utf-8 ./.venv/Scripts/python.exe -m pytest tests/ -q
 ```
+
+**If `cv2_backend_status()` says `available: False`, the venv is stale, not the code.** That was true
+of the shipping venv until 2026-07-17: `pyproject.toml`'s `autodraw` extra declares
+`opencv-python>=4.6`, but `.venv` predated it and `run.bat` only bootstraps when `.venv` is *missing*
+— so every image op silently fell back to the scipy/skimage path and **none of the measured OpenCV
+gain was active in the app as installed**. The fallback is by design and correct, just ~20% slower
+with pad detection reverted to a global threshold (the configuration where map 4 finds **0** pads
+instead of 13). Re-run `pip install -e ".[autodraw,dev]"` after any dependency change, and check
+`cv2_backend_status()` before trusting a timing measurement.
 
 Always `compileall` before finishing; clean `__pycache__`/`egg-info`; keep `.venv`.
 
