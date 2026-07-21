@@ -113,6 +113,9 @@ def tab(cockpit):
     t._last_click = None
     t._last_tri = None
     t._pending = None
+    t._candidates = []
+    t._route_queue = []
+    t._routing_all = False
     t._tdrag = None
     t._edrag = None
     t._route_failed = False
@@ -124,6 +127,12 @@ def tab(cockpit):
     t._edit_var.set(False)
     t._one_step_var.set(False)          # two-step is the default
     t._scan_sec.set_open(False)         # collapsed, as it is built
+    t._find_sec.set_open(False)
+    t._find_min.set("2")
+    t._find_max.set("0")
+    t._find_cls.set("")
+    t._find_gate.set(False)             # ML class gate off by default
+    t._find_blob.set(False)
     t._update_gate()
     t._restore_layers([{k: lay[k] for k in ("key", "color", "visible",
                                             "gds_num")}
@@ -1573,3 +1582,150 @@ def test_the_feedback_log_records_that_the_shape_was_drawn(tab, monkeypatch):
     kind, ctx = events[0]
     assert kind == "accept", "a drawn device is still an accepted one"
     assert ctx["drawn"] is True
+
+
+# ---------------------------------------------------------------- find targets
+#
+# The GUI hook for `scan.find_targets`: a whole-frame sweep that OUTLINES every
+# candidate and routes nothing until asked. The scan has already fitted each
+# flake, so clicking one must adopt that fit rather than re-run the detector
+# behind the operator's back and select a different shape than the one they
+# aimed at.
+
+
+def _found_target(cx, cy, side=40.0, label="crystalline_flake"):
+    from beamxplorer.electrodes import scan
+    h = side / 2.0
+    tri = np.array([[cx - h, cy + h], [cx + h, cy + h], [cx, cy - h]], float)
+    return scan.Target(triangle=tri, outline=tri.copy(),
+                       centroid=np.array([cx, cy], float), side_px=side,
+                       label=label, score=0.9, tile_ij=(0, 0))
+
+
+def _find_probe(tab, monkeypatch):
+    """Capture the kwargs the panel hands the engine, and run compute inline."""
+    from beamxplorer.electrodes import scan
+    seen = {}
+    monkeypatch.setattr(scan, "find_targets",
+                        lambda source, **kw: (seen.update(kw), [])[1])
+    monkeypatch.setattr(tab.bridge, "run_compute",
+                        lambda fn, on_done=None, on_error=None: on_done(fn()))
+    return seen
+
+
+def test_clicking_a_found_target_adopts_its_fit(tab, monkeypatch):
+    picked = []
+    monkeypatch.setattr(tab, "_pick_target", lambda *a, **k: picked.append(a))
+    t = _found_target(100, 100)
+    tab._candidates = [t]
+
+    tab._route(100, 100)
+    assert not picked, "clicking a found target re-ran the detector"
+    assert tab._pending is not None, "the click did not adopt the candidate"
+    assert np.allclose(tab._pending["tri"], t.triangle)
+    assert tab._pending["label"] == "crystalline_flake"
+    assert tab._pending["drawn"] is False, "a scanned fit is not operator-drawn"
+
+
+def test_clicking_away_from_every_found_target_still_detects(tab, monkeypatch):
+    """The hook must not swallow clicks on flakes the scan never found."""
+    picked = []
+    monkeypatch.setattr(tab, "_pick_target", lambda *a, **k: picked.append(a))
+    tab._candidates = [_found_target(150, 150)]
+    tab._route(10, 10)
+    assert picked, "a click off every candidate never reached the detector"
+
+
+def test_candidate_hit_test(tab):
+    tab._candidates = [_found_target(50, 50), _found_target(150, 150)]
+    assert tab._candidate_at(50, 52) is tab._candidates[0]
+    assert tab._candidate_at(150, 152) is tab._candidates[1]
+    assert tab._candidate_at(5, 5) is None
+
+
+def test_clearing_the_search_keeps_the_design(tab):
+    tab._candidates = [_found_target(100, 100)]
+    tab._devices = [_device(tab)]
+    tab._clear_candidates()
+    assert tab._candidates == []
+    assert len(tab._devices) == 1, "Clear dropped placed devices, not the search"
+
+
+def test_route_all_refuses_the_legacy_pattern_rather_than_stalling(tab, monkeypatch):
+    """`_do_route` bounces before dispatching under the legacy 3-term T, so
+    `_on_routed` never fires — a batch would wait on it forever."""
+    sent = []
+    monkeypatch.setattr(tab, "_do_route", lambda *a, **k: sent.append(a))
+    monkeypatch.setattr(tab, "_pattern_code", lambda: "t3")     # not in _rich
+    tab._candidates = [_found_target(100, 100)]
+    tab._route_all()
+    assert not sent
+    assert tab._route_queue == []
+    assert tab._routing_all is False
+
+
+def test_route_all_routes_one_at_a_time(tab, monkeypatch):
+    """Sequential, not parallel: each device must see the ones already placed as
+    obstacles, or leads from different flakes would cross."""
+    sent = []
+    monkeypatch.setattr(tab, "_do_route", lambda ix, iy, **k: sent.append((ix, iy)))
+    monkeypatch.setattr(tab, "_pattern_code", lambda: tab._rich[0])
+    tab._candidates = [_found_target(60, 60), _found_target(120, 120),
+                       _found_target(180, 60)]
+    tab._route_all()
+    assert tab._routing_all is True
+    assert len(sent) == 1, "Route all dispatched more than one route at once"
+    assert len(tab._route_queue) == 2
+    while tab._route_queue:                 # drain, as _on_routed does
+        tab._route_next()
+    assert [s[0] for s in sent] == [60.0, 120.0, 180.0]
+
+
+def test_route_all_skips_targets_already_routed(tab, monkeypatch):
+    sent = []
+    monkeypatch.setattr(tab, "_do_route", lambda ix, iy, **k: sent.append((ix, iy)))
+    monkeypatch.setattr(tab, "_pattern_code", lambda: tab._rich[0])
+    t = _found_target(100, 100)
+    tab._candidates = [t]
+    dev = _device(tab)
+    dev["res"].triangle = t.triangle        # a device already stands here
+    tab._devices = [dev]
+    tab._route_all()
+    assert not sent, "Route all re-routed a flake that already has a device"
+
+
+def test_find_filters_reach_the_engine_in_pixels(tab, monkeypatch):
+    seen = _find_probe(tab, monkeypatch)
+    tab._find_min.set("2")
+    tab._find_max.set("0")
+    tab._do_find()
+    ppu = tab._ppu()
+    assert seen["min_side_px"] == pytest.approx(2.0 * ppu)
+    assert seen["max_side_px"] == pytest.approx(0.0)
+    assert seen["allow_non_triangle"] is False
+
+
+def test_class_gate_has_all_three_engine_states(tab, monkeypatch):
+    """`include_classes` is None=off / []=crystalline-only / [..]=plus those.
+    The panel must reach all three, or a state is unreachable from the GUI."""
+    seen = _find_probe(tab, monkeypatch)
+
+    tab._do_find()
+    assert seen["include_classes"] is None, "the class gate must default OFF"
+
+    tab._find_gate.set(True)
+    tab._do_find()
+    assert seen["include_classes"] == [], "ticked + blank = crystalline only"
+
+    tab._find_cls.set(" bilayer , polycrystal ")
+    tab._do_find()
+    assert seen["include_classes"] == ["bilayer", "polycrystal"]
+
+
+def test_naming_a_class_implies_the_gate(tab, monkeypatch):
+    """Typing a class with the switch off must not silently change nothing."""
+    seen = _find_probe(tab, monkeypatch)
+    tab._find_gate.set(False)
+    tab._find_cls.set("bilayer")
+    tab._do_find()
+    assert seen["include_classes"] == ["bilayer"]

@@ -105,12 +105,13 @@ def _try_import_autodraw():
         from beamxplorer.electrodes import recognizer
         from beamxplorer.electrodes import gdsexport
         from beamxplorer.electrodes import smartselect
+        from beamxplorer.electrodes import scan
         from beamxplorer.electrodes.geometry import offset_polyline
     except Exception:
         return None
     mods = {"np": np, "Image": Image, "ad": ad, "project": project,
             "offset_polyline": offset_polyline, "gdsexport": gdsexport,
-            "smartselect": smartselect,
+            "smartselect": smartselect, "scan": scan,
             "pipeline": pipeline, "pads": pads, "gen": gen, "io": io,
             # NOTE: no raw "detect_contact_pads" entry on purpose. Its min-area
             # gate is RELATIVE to the array handed to it, so calling it on a
@@ -326,6 +327,14 @@ class AutoDrawTab(Tab):
         self._route_failed = False  # the last route failed -> Force is worth offering
         self._result = None         # the most-recently routed device (for status)
         self._devices = []          # ALL routed devices: {res, obst, padc}
+        # Whole-frame scan (scan.find_targets): CANDIDATES are outlined, not
+        # routed. Clicking one adopts its fit as the pending target; Route all
+        # walks `_route_queue` through the ordinary route path, one at a time,
+        # so every device still sees the ones before it as obstacles.
+        self._candidates = []       # list[scan.Target]
+        self._route_queue = []      # candidates Route-all has yet to route
+        self._routing_all = False   # a Route-all batch is in flight
+        self._routed_all_n = 0      # device count that batch would reach if all ok
         self._design_polys_px = None
         self._um_per_px = None
         self._mosaic = None         # MosaicMap from the last scan (px<->stage)
@@ -360,6 +369,7 @@ class AutoDrawTab(Tab):
         self._build_params(rbody)
         self._build_layers(rbody)
         self._build_runstrip(rbody)
+        self._build_find(rbody)     # collapsed: whole-frame target scan
         self._build_scan(rbody)     # collapsed, last: setup, not the main path
         self._side_wheel()          # the column is built; give it a mouse wheel
         self._update_gate()         # panel starts at step 1, not falsely live
@@ -603,6 +613,229 @@ class AutoDrawTab(Tab):
         self._upp_prov = ttk.Label(row, text="default (1.97 px/µm)",
                                    style="Muted.TLabel")
         self._upp_prov.pack(side="left", padx=(T.PAD_S, 0))
+
+    def _build_find(self, parent):
+        """Whole-frame target scan. Distinct from "Scan & Stitch" below, which
+        moves the STAGE: this one only reads the frame already loaded."""
+        sec = self._collapsible(
+            parent, "Find Targets",
+            "Sweep the whole frame in tiles; outlines first, routing is your call",
+            expanded=False)
+        sec.pack(fill="x", pady=(T.PAD_L, 0))
+        self._find_sec = sec
+        self._find_min = W.LabeledField(sec.body, "Min side", unit="um",
+                                        width=8, initial="2")
+        self._find_min.pack(fill="x")
+        self._find_max = W.LabeledField(sec.body, "Max side", unit="um",
+                                        width=8, initial="0")
+        self._find_max.pack(fill="x")
+        # The ML class gate has THREE states, and the engine spells them
+        # `include_classes=None` (off) / `[]` (crystalline only) / `[...]` (plus
+        # those) -- so the panel needs both a switch and a field, or "crystalline
+        # only" would be unreachable. Off by DEFAULT: the classifier's
+        # crystalline recall is ~25%, so gating strictly drops real flakes.
+        self._find_gate = tk.BooleanVar(value=False)
+        ttk.Checkbutton(sec.body, text="ML class gate (crystalline only)",
+                        variable=self._find_gate,
+                        style="TCheckbutton").pack(anchor="w", pady=(T.PAD_S, 0))
+        self._find_cls = W.LabeledField(sec.body, "Also keep", unit="",
+                                        width=22, initial="")
+        self._find_cls.pack(fill="x")
+        self._find_blob = tk.BooleanVar(value=False)
+        ttk.Checkbutton(sec.body, text="Accept non-triangular blobs",
+                        variable=self._find_blob,
+                        style="TCheckbutton").pack(anchor="w", pady=(T.PAD_S, 0))
+        brow = ttk.Frame(sec.body, style="Card.TFrame")
+        brow.pack(fill="x", pady=(T.PAD_S, 0))
+        self._find_btn = ttk.Button(brow, text="Find targets",
+                                    style="Accent.TButton", command=self._do_find)
+        self._find_btn.pack(side="left")
+        self._findall_btn = ttk.Button(brow, text="Route all", style="TButton",
+                                       command=self._route_all)
+        self._findall_btn.pack(side="left", padx=(T.PAD, 0))
+        ttk.Button(brow, text="Clear", style="TButton",
+                   command=self._clear_candidates).pack(side="left",
+                                                        padx=(T.PAD, 0))
+        self._find_note = ttk.Label(
+            sec.body, text="Outlines every flake in the frame. Nothing is routed "
+            "until you click one, or press Route all.", style="Muted.TLabel",
+            wraplength=240, justify="left")
+        self._find_note.pack(anchor="w", pady=(T.PAD_S, 0))
+        self._findall_btn.state(["disabled"])
+
+    def _do_find(self):
+        """Scan the loaded frame for candidate targets. Off the Tk thread: a big
+        frame is many tiles, each a full detector run."""
+        if self._img is None:
+            self._set_status("Load a frame first", T.AMBER)
+            return
+        scan = self._mods.get("scan")
+        if scan is None:
+            self._set_status("Target scan unavailable in this build", T.AMBER)
+            return
+        try:
+            ppu = self._ppu()
+            lo_um = float(self._find_min.get() or 0)
+            hi_um = float(self._find_max.get() or 0)
+        except ValueError:
+            self._set_status("Min/Max side must be numbers", T.RED)
+            return
+        classes = [c.strip() for c in self._find_cls.get().split(",") if c.strip()]
+        # Naming a class implies the gate -- otherwise the field would sit there
+        # accepting input and quietly changing nothing.
+        gate_on = bool(self._find_gate.get()) or bool(classes)
+        blobs = bool(self._find_blob.get())
+        img = self._img
+        self._find_btn.state(["disabled"])
+        self._set_status("Scanning the frame for targets...", T.AMBER)
+        self._find_note.configure(text="Scanning...", foreground=T.AMBER)
+
+        def prog(p):
+            # Scan thread: bridge.log is the only thread-safe channel here.
+            self.bridge.log(f"find: tile {p.tile_index + 1}/{p.n_tiles} — "
+                            f"{p.total} target(s) so far", "info")
+
+        def compute():
+            return scan.find_targets(
+                img, min_side_px=lo_um * ppu, max_side_px=hi_um * ppu,
+                include_classes=(classes if gate_on else None),
+                allow_non_triangle=blobs, progress=prog)
+
+        self.bridge.run_compute(compute, on_done=self._found,
+                                on_error=self._find_failed)
+
+    def _found(self, targets):
+        self._candidates = list(targets or [])
+        self._find_btn.state(["!disabled"])
+        self._findall_btn.state(["!disabled" if self._candidates else "disabled"])
+        self._repaint()
+        n = len(self._candidates)
+        if n:
+            self._set_status(f"{n} target(s) found — click one to select it",
+                             T.GREEN)
+            self._find_note.configure(
+                text=f"{n} outlined. Click one to make it the pending target, "
+                     "then Generate — or Route all to do every one.",
+                foreground=T.MUTED)
+        else:
+            self._set_status("No targets passed the filters", T.AMBER)
+            self._find_note.configure(
+                text="Nothing passed the filters. Lower Min side, turn the class "
+                     "gate off, or accept non-triangular blobs.", foreground=T.AMBER)
+
+    def _find_failed(self, msg):
+        self._find_btn.state(["!disabled"])
+        self._set_status(f"Find targets failed: {msg}", T.RED)
+        self._find_note.configure(text=str(msg), foreground=T.RED)
+        self.bridge.log(f"find_targets failed: {msg}", "error")
+
+    def _clear_candidates(self):
+        """Drop the found candidates. Placed devices are untouched — this clears
+        the search, not the design."""
+        self._candidates = []
+        self._route_queue = []          # also stops a Route-all batch in flight
+        self._routing_all = False
+        self._findall_btn.state(["disabled"])
+        self._repaint()
+        self._find_note.configure(text="Cleared.", foreground=T.MUTED)
+
+    def _candidate_at(self, ix, iy):
+        """The found candidate under an image-space point, or None."""
+        for t in self._candidates:
+            tri = getattr(t, "triangle", None)
+            if tri is not None and _pt_in_tri((ix, iy), tri):
+                return t
+        return None
+
+    def _is_routed(self, t) -> bool:
+        for dev in self._devices:
+            tri = getattr(dev["res"], "triangle", None)
+            if tri is not None and _pt_in_tri(tuple(t.centroid), tri):
+                return True
+        return False
+
+    def _adopt_candidate(self, t):
+        """Make a found candidate the pending target. The scan already fitted
+        this flake, so re-running the detector on the click could only produce a
+        DIFFERENT (not better) fit — adopt the one the operator can see."""
+        np = self._mods["np"]
+        cx, cy = float(t.centroid[0]), float(t.centroid[1])
+        if self._one_step():
+            self._do_route(cx, cy, tri=np.asarray(t.triangle, float),
+                           outline=t.outline)
+            return
+        self._pending = {"tri": np.asarray(t.triangle, float),
+                         "outline": t.outline, "click": (cx, cy),
+                         "label": t.label or "", "conf": float(t.score),
+                         "drawn": False, "dev": None, "moved": False}
+        self._repaint()
+        self._update_gate()
+        what = (f"Target {t.label} ({t.score:.0%})" if t.label
+                else f"Target — side {t.side_px / max(self._ppu(), 1e-9):.1f} um")
+        self._set_status(f"{what} — drag a corner to correct it, then Generate",
+                         T.GREEN)
+
+    def _draw_candidates(self):
+        """Outline the found candidates that are neither pending nor routed —
+        thin and dashed, so the pending target still reads as the selected one."""
+        t = self._img_to_canvas
+        lay = self._layer("outline")
+        if lay is not None and not lay.get("visible", True):
+            return
+        colour = lay["color"] if lay is not None else self._CYAN
+        pend = (self._pending or {}).get("click")
+        for c in self._candidates:
+            if pend is not None and _pt_in_tri(pend, c.triangle):
+                continue                      # it is the pending target already
+            if self._is_routed(c):
+                continue                      # a device stands here now
+            poly = c.outline if (c.outline is not None
+                                 and len(c.outline) >= 3) else c.triangle
+            pts = []
+            for vx, vy in poly:
+                pts += list(t(float(vx), float(vy)))
+            self.canvas.create_polygon(pts, outline=colour, fill="", width=1,
+                                       dash=(3, 3), tags="cand")
+
+    def _route_all(self):
+        """Route every found candidate. One at a time through the ordinary route
+        path (chained in `_on_routed`), NOT in parallel: each device must see the
+        ones already placed as obstacles, or they would cross each other."""
+        if not self._candidates:
+            self._set_status("Nothing found to route — Find targets first",
+                             T.AMBER)
+            return
+        # `_do_route` bounces before dispatching (so `_on_routed` never fires and
+        # the chain would stall here, silently) on exactly two conditions — and
+        # both are batch-wide, so refusing the whole batch once is honest and
+        # covers every item.
+        if self._pattern_code() not in self._rich:
+            self._set_status("'3-term T (classic)' picks its own triangle — it "
+                             "cannot route found targets. Choose another pattern",
+                             T.AMBER)
+            return
+        if self._read_params() is None:
+            self._set_status("Bad parameter — fix the panel, then Route all",
+                             T.RED)
+            return
+        self._route_queue = [c for c in self._candidates if not self._is_routed(c)]
+        n = len(self._route_queue)
+        if not n:
+            self._set_status("Every found target is already routed", T.MUTED)
+            return
+        self._routing_all = True
+        self._routed_all_n = len(self._devices) + n     # if every one succeeds
+        self._set_status(f"Routing {n} found target(s)...", T.AMBER)
+        self._route_next()
+
+    def _route_next(self):
+        """Pop the next queued candidate and route it."""
+        if not self._route_queue:
+            return
+        t = self._route_queue.pop(0)
+        np = self._mods["np"]
+        self._do_route(float(t.centroid[0]), float(t.centroid[1]),
+                       tri=np.asarray(t.triangle, float), outline=t.outline)
 
     def _build_scan(self, parent):
         # Collapsed: a chip is scanned once at the start of a session, and this
@@ -1618,6 +1851,8 @@ class AutoDrawTab(Tab):
         self._render_view()
         for dev in self._devices:
             self._draw_overlays(dev["res"])
+        if self._candidates:                # found-but-not-yet-routed outlines
+            self._draw_candidates()
         if self._pending is not None:       # the target + its corner handles
             self._draw_pending()
         if self._edit:                      # draggable route-vertex handles
@@ -2142,6 +2377,14 @@ class AutoDrawTab(Tab):
                 self._set_status(
                     f"Removed device — {len(self._devices)} left", T.INK_SECONDARY)
                 self._update_gate()
+                return
+        # Click inside a found candidate -> adopt the fit the scan already made
+        # and showed them, rather than re-detecting the same flake behind their
+        # back and possibly selecting a different shape than the one they aimed at.
+        if tri is None:
+            cand = self._candidate_at(ix, iy)
+            if cand is not None:
+                self._adopt_candidate(cand)
                 return
         # Two-step, unless asked otherwise — and never for the legacy 3-term T,
         # which routes from a CLICK (pipeline.autodraw_electrodes picks its own
@@ -3456,6 +3699,21 @@ class AutoDrawTab(Tab):
                 text=(res.msg or "Route failed") + "  —  press Force to ignore "
                 "restrictions, then Edit routes to drag vertices.",
                 foreground=T.AMBER)
+        # Route all: hand over to the next queued candidate. Deferred via `after`
+        # so this device's repaint lands first, and driven from BOTH branches —
+        # one flake that cannot be routed must not strand the rest of the batch.
+        if self._route_queue:
+            self._set_status(f"Routing found targets — "
+                             f"{len(self._route_queue)} left", T.AMBER)
+            self.after(10, self._route_next)
+        elif self._routing_all:
+            self._routing_all = False
+            n = len(self._devices)
+            failed = self._routed_all_n - n
+            self._set_status(
+                f"Route all finished — {n} device(s)"
+                + (f", {failed} could not be routed" if failed > 0 else ""),
+                T.GREEN if failed <= 0 else T.AMBER)
 
     def _draw_overlays(self, res):
         """Draw one device, layer by layer. Everything on the canvas belongs to
