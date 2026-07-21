@@ -33,7 +33,7 @@ import pytest
 # (90% of 1920x1080); and the minsize floor.
 _SIZES = [(1920, 1080), (1728, 972), (980, 680)]
 
-_TAB_NAMES = ["CONTROL", "QUEUE", "AUTODRAW", "CONSOLE"]
+_TAB_NAMES = ["CONTROL", "QUEUE", "AUTODRAW", "OPTICS", "CONSOLE"]
 
 # The debt register: (tab, size) combinations that are known NOT to fit, each
 # with its owner and measured shortfall. Deliberately per-SIZE — QUEUE is fine
@@ -45,10 +45,8 @@ _TAB_NAMES = ["CONTROL", "QUEUE", "AUTODRAW", "CONSOLE"]
 # then fail for nobody's mistake. An XPASS here is the signal to delete the
 # entry, not a build break for whoever fixed it.
 _KNOWN_OVERFLOW = {
-    ("AUTODRAW", 1920, 1080): "AutoDraw workstream: tab needs ~1227 px of "
-                              "height, gets ~908. Must scroll or reflow.",
-    ("AUTODRAW", 1728, 972): "AutoDraw workstream: tab needs ~1227 px of "
-                             "height, gets ~800. Must scroll or reflow.",
+    # AUTODRAW at 1920x1080 and 1728x972 used to be here and now XPASS, so per
+    # the rule above their entries are gone. Only the minsize floor is left.
     ("AUTODRAW", 980, 680): "AutoDraw workstream: tab needs ~937x1227, gets "
                             "~928x524.",
     ("QUEUE", 980, 680): "Queue's right column (Run/Add/Array) needs ~715 px "
