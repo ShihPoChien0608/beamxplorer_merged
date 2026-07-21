@@ -69,6 +69,48 @@ thing. auto_pattern's venv also runs the suite green, but it can never fail the 
 above), so a green run there proves less. **DO NOT delete `.venv`** (the user runs `run.bat`), and do
 not delete `beamxplorer.egg-info` either — it is what makes the editable install resolve.
 
+**`.venv` is machine-bound, and a BROKEN one is the single case `run.bat` cannot self-heal.** A venv
+is not relocatable: `.venv/pyvenv.cfg` hard-codes its base interpreter and its creation path, here
+
+```
+home    = C:\Program Files\Python314
+command = ...C:\Users\Nanyte\Desktop\beamxplorer_merged\.venv
+```
+
+so on a checkout under a *different* Windows profile, or one where Python 3.14 isn't installed at
+that path, every `.venv\Scripts\python.exe` call dies with `did not find executable at
+'C:\Program Files\Python314\python.exe'` — **before** running any code, so it looks nothing like a
+Python error. Confirmed on the `rn487` profile 2026-07-21: the suite could not be run at all, and
+the only interpreter on PATH was Anaconda, which has no `pytest`. `run.bat` bootstraps **only when
+`.venv` is missing**, so a present-but-dead `.venv` gets skipped by the launcher *and* is protected
+by the rule above.
+
+**Do NOT resolve this by deleting `.venv` — that was tried on 2026-07-21 and is a trap twice over:**
+
+1. **`run.bat` cannot rebuild it here.** It bootstraps with `py` if present, else `python`
+   (`run.bat:36-37`). There is no `py`; `python` is **Anaconda 3.8.18**, and `pyproject.toml` sets
+   `requires-python = ">=3.9"`, so `pip install -e ".[autodraw]"` (`run.bat:54`) refuses and the
+   script falls straight to `:fail`. You would trade a venv that's merely unusable *here* for one
+   that cannot install the package *anywhere*. The only registered interpreter is 3.8; the
+   `WindowsApps\python3.exe` on PATH is a 0-byte Store stub.
+2. **The repo lives inside OneDrive** (`C:\Users\rn487\OneDrive\Desktop\...`), so a delete **syncs
+   to the rig PC**, where that same 381 MB venv is the one the operator actually runs `run.bat`
+   with. It is not in git and cannot be restored.
+
+**The working setup on a non-`Nanyte` profile is a side-by-side conda env — `.venv` untouched:**
+
+```powershell
+conda create -n bx python=3.12 -y
+C:\Users\<you>\anaconda3\envs\bx\python.exe -m pip install -e ".[autodraw,dev]"
+$env:PYTHONIOENCODING="utf-8"; C:\Users\<you>\anaconda3\envs\bx\python.exe -m pytest tests/ -q
+```
+
+Verified 2026-07-21 on the `rn487` profile: **376 passed, 2 xfailed, 2 xpassed in 9m23s**. It is a
+genuine clean env — `import autodraw` raises `ModuleNotFoundError`, so `test_standalone.py` means
+what it claims there — and `cv2_backend_status()` reports `available: True` with the documented 12
+enabled / 3 reverted ops. Note `run.bat` still won't work on such a profile (it only ever looks for
+`.venv`); use the conda interpreter directly for tests and headless runs.
+
 **Working in a git worktree: `import beamxplorer` can silently be the MAIN repo.** `.venv` lives in
 the main checkout and has this repo installed editable, so
 `site-packages/__editable__.beamxplorer-0.4.0.pth` puts a finder on `sys.meta_path` pointing at
@@ -80,9 +122,36 @@ no error. Pass `PYTHONPATH=<worktree>` for any script outside the tree, and prin
 `beamxplorer.__file__` before believing a measurement.
 
 ```bash
-# tests (366 as of 2026-07-17, after merging the two-step/Control-tab/whole-map-scan lanes)
+# tests (416 as of 2026-07-21, after adding the optics module + OPTICS tab;
+#        416 passed / 2 xfailed / 2 xpassed, ~6-9 min. NB the full suite runs
+#        subprocess import checks — do NOT run compileall or anything else that
+#        writes __pycache__ CONCURRENTLY with it: a half-written .pyc makes
+#        test_standalone's subprocess import fail, which looks exactly like a
+#        real invariant violation and vanishes on re-run.)
 PYTHONIOENCODING=utf-8 ./.venv/Scripts/python.exe -m pytest tests/ -q
+
+# one file / one test / by keyword -- the suite drives Tk and 129 MP images, so narrow it while
+# iterating and run it whole before finishing
+... -m pytest tests/test_standalone.py -q
+... -m pytest "tests/test_standalone.py::test_no_absolute_ported_imports" -q
+... -m pytest tests/ -q -k "overlap and not slow"
 ```
+
+### Extras, and what breaks without them
+
+`pyproject.toml` splits deps into six extras because **the core client is deliberately
+dependency-free** (see Layers). Day-to-day work wants `pip install -e ".[autodraw,dev]"`.
+
+| extra | pulls | absent ⇒ |
+|---|---|---|
+| `dev` | pytest, pytest-timeout | no suite |
+| `autodraw` | numpy, pillow, scipy, scikit-image, matplotlib, **opencv-python** | engine/GUI won't import; cv2 alone degrades silently (above) |
+| `gds` | gdstk | **nothing breaks** — `autodraw.write_gds` falls back to pure-Python `_gdswrite`. gdstk has **no wheel on Python 3.14**, which is exactly what `.venv` targets, so this extra is expected to be uninstallable here. That is why the fallback exists; don't "fix" it by making gdstk required. |
+| `dl`, `dl-sam`, `dl-fastsam` | onnxruntime / torch+SAM / ultralytics | `method='dl'` only; all import-guarded |
+
+**There is no linter configured** — no ruff/flake8/black section exists in `pyproject.toml`, and none
+is wanted. `compileall` + the pytest suite *is* the check; don't go hunting for a lint config or add
+one uninvited.
 
 **If `cv2_backend_status()` says `available: False`, the venv is stale, not the code.** That was true
 of the shipping venv until 2026-07-17: `pyproject.toml`'s `autodraw` extra declares
@@ -127,10 +196,21 @@ globals).
 
 - `beamxplorer/client.py`, `transport.py`, `types.py`, `errors.py` — API client, **dependency-free**.
   Keep it that way; `import beamxplorer` must not pull numpy/cv2/torch.
-- `beamxplorer/gui/` — the Tk cockpit. Four tabs: **CONTROL** (`tabs/control.py`, camera-centric
+- `beamxplorer/gui/` — the Tk cockpit. Five tabs: **CONTROL** (`tabs/control.py`, camera-centric
   — merged from the old Dashboard/Motion/Camera on 2026-07-17, composing the `Panel` builders in
   `tabs/camera.py`, `motion.py`, `telemetry.py`), QUEUE, AUTODRAW (`tabs/autodraw_tab.py`, the
-  workbench), CONSOLE.
+  workbench), OPTICS (`tabs/optics_tab.py`, the beam-expander designer — added 2026-07-21, no
+  bridge traffic, pure client-side calculation), CONSOLE.
+- `beamxplorer/optics.py` — beam-expander / collimation math (thin-lens + exact Gaussian q-chain).
+  **Pure `math`, no numpy/tkinter** — `tests/test_optics.py` AST-checks that, so a lazy import
+  breaks a test, not a user. The core physics: output stays collimated only on the afocal locus
+  `d = f1 + f2`; resizing therefore takes TWO coupled knobs (tune f1, re-track d). Detune SIGN is
+  subtle — lengthening past afocal CONVERGES the output in both Keplerian and Galilean layouts,
+  because the Keplerian marginal ray has crossed the axis and its slope alone reads backwards.
+  That was a real bug in the first draft; `test_lengthening_past_afocal_converges_both_layouts`
+  pins it. The OPTICS tab recomputes readouts AND both canvases from one coalesced `after_idle`
+  pass, drawing from inputs frozen at recompute time — so preview and projection cannot disagree
+  with the numbers, and a `<Configure>` redraw mid-edit cannot trace a half-typed beam.
 - `beamxplorer/electrodes/` — the engine (see below).
 - `beamxplorer/electrodes/imsource.py` — the region readers (`open_source`, `ArraySource`,
   `BmpMemmapSource`). They **live in the engine**, because the engine reads images too (`scan`,
@@ -157,6 +237,12 @@ globals).
 - **Detection paths:** `v2` (default; robust classical ensemble + watershed + RANSAC 3-line fit),
   `v1` (simple classical), `smart` (irregular/non-triangle targets via `smartselect`), `opencv`
   (`cv2.grabCut` click-to-mask), `dl` (optional ONNX/SAM backends, import-guarded).
+- **Resist-coated chips are a known unsolved case.** Detection is tuned for *bare* SiO2/Si; a
+  photoresist/PMMA overlayer collapses flake contrast and the detector finds nothing. It is an
+  interference effect, not a thresholding bug — do not "fix" it with more CLAHE. The surveyed
+  options, and why the fix is a bare pre-scan plus fiducial registration rather than through-resist
+  detection, are in [`docs/resist_contrast.md`](docs/resist_contrast.md) (design note, not
+  implemented).
 - **Whole-map scan:** `scan.find_targets(src)` — the tiled front door to v2 for an image too big
   to detect full-frame. Tiles → per-tile v2 → drop anything touching a **cut** edge (a seam, never
   the image border; the neighbour tile holds it whole) → global triangle-IoU NMS. Returns every
