@@ -149,3 +149,60 @@ def test_incentre_and_inradius_are_the_inscribed_circle():
     r = HB._inradius(BIG)
     assert _min_edge_distance(c, BIG) == pytest.approx(r, abs=1e-6)
     assert r > 0
+
+
+# ------------------------------------------------- N-terminal rectangle bar
+
+def test_rect_bar_two_terminal_is_the_plain_bar():
+    """N=2 (the default) is unchanged: exactly the two full-width current contacts,
+    no taps, the bar the only kept poly."""
+    g = HB.rect_bar_geometry([0, 0], [1, 0], L=200, W=40)
+    kinds = [c["kind"] for c in g["contacts"]]
+    assert kinds == ["current", "current"]
+    assert all(abs(c["width"] - 40.0) < 1e-6 for c in g["contacts"])
+    assert len(g["protect"]) == 1 and g["n_terminals"] == 2
+
+
+def test_rect_bar_n_terminal_adds_edge_taps_on_one_side():
+    """N>2 adds N-2 narrow voltage taps, all on ONE long edge, leaving the two
+    current ends intact."""
+    g = HB.rect_bar_geometry([0, 0], [1, 0], L=200, W=40, n_terminals=6,
+                             tap_w=6, tap_gap=20)
+    cur = [c for c in g["contacts"] if c["kind"] == "current"]
+    taps = [c for c in g["contacts"] if c["kind"] == "voltage"]
+    assert len(cur) == 2 and len(taps) == 4 and g["n_terminals"] == 6
+    assert all(abs(t["width"] - 6.0) < 1e-6 for t in taps), "taps are the tap width"
+    # p is the in-plane normal; every tap sits on the SAME side of the bar axis.
+    d = np.asarray(g["dir"]); p = np.array([-d[1], d[0]])
+    signs = {float(np.dot(np.asarray(t["anchor"]) - g["center"], p)) > 0 for t in taps}
+    assert signs == {True}, "all taps on one edge"
+    assert all(np.allclose(t["outDir"], p) for t in taps), "taps exit outward"
+
+
+def test_rect_bar_tap_pitch_follows_wire_plus_gap():
+    """Spacing works like the N-term FET: centre pitch == tap_w + tap_gap, evenly."""
+    g = HB.rect_bar_geometry([0, 0], [1, 0], L=300, W=40, n_terminals=6,
+                             tap_w=6, tap_gap=20)
+    d = np.asarray(g["dir"])
+    us = sorted(float(np.dot(np.asarray(t["anchor"]) - g["center"], d))
+                for t in g["contacts"] if t["kind"] == "voltage")
+    pitches = [round(us[i + 1] - us[i], 6) for i in range(len(us) - 1)]
+    assert pitches == [26.0, 26.0, 26.0], "pitch = 6 + 20, uniform"
+    # A lone tap (N=3) sits at mid-bar.
+    g3 = HB.rect_bar_geometry([0, 0], [1, 0], L=300, W=40, n_terminals=3, tap_w=6)
+    u3 = [c["anchor"] for c in g3["contacts"] if c["kind"] == "voltage"]
+    assert len(u3) == 1 and abs(float(np.dot(u3[0], d))) < 1e-6
+
+
+def test_rect_bar_taps_do_not_change_which_bar_fits():
+    """The taps are not part of ``protect``, so the fit is decided by the bar alone:
+    a 2-terminal bar and a 6-terminal bar of the same size are the identical bar,
+    both honouring the margin."""
+    two = HB.fit_rect_bar_in_triangle(BIG, width=40, length=200, n_terminals=2,
+                                      margin=9.0)
+    six = HB.fit_rect_bar_in_triangle(BIG, width=40, length=200, n_terminals=6,
+                                      tap_w=6, tap_gap=20, margin=9.0)
+    assert two is not None and six is not None
+    assert np.allclose(two["bar"], six["bar"]), "same bar, taps aside"
+    for corner in six["protect"][0]:
+        assert _min_edge_distance(corner, BIG) >= 9.0 - 1e-6

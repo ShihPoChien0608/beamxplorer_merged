@@ -163,6 +163,44 @@ def test_channel_w_drives_the_bar_width_without_shape_params():
     assert g is not None and abs(g["W"] - 30.0) < 1e-6
 
 
+def test_rect_bar_n_terminal_routes_current_ends_plus_edge_taps():
+    """N electrodes on a rectangle bar: 2 current contacts at the ends + N-2 voltage
+    taps evenly along ONE edge, each routed to its own pad. The kept material stays a
+    SINGLE bar -- taps are contacts, not extra channel. (Small pads so 4 well-spaced
+    terminals each get a distinct target; the router refuses honestly when they can't,
+    which is exactly what test_..._too_crowded checks.)"""
+    g = fit("rect_bar", n_terminals=4, params={"width": 40.0, "length": 240.0})
+    taps = [c for c in g["contacts"] if c["kind"] == "voltage"]
+    assert len(g["contacts"]) == 4 and len(taps) == 2
+    d = G.generate_electrode_polys(Src(), TRI, pattern="rect_bar", n_terminals=4,
+                                   shape_params={"width": 40.0, "length": 240.0},
+                                   pads=aligned_pads(g, size=36.0), **KW)
+    assert d["leads"], d["msg"]
+    assert len(d["leads"]) == 4, "one lead per terminal (2 current + 2 taps)"
+    assert len(d["channel"]) == 1, "the taps do not add kept material"
+
+
+def test_rect_bar_too_many_taps_to_route_fails_honestly():
+    """Pack more taps than the flake's pads can separately reach and the device is
+    refused, not fudged -- a bar whose taps share a pad measures nothing."""
+    g = fit("rect_bar", n_terminals=8, params={"width": 40.0, "length": 200.0})
+    d = G.generate_electrode_polys(Src(), TRI, pattern="rect_bar", n_terminals=8,
+                                   shape_params={"width": 40.0, "length": 200.0},
+                                   pads=aligned_pads(g), **KW)
+    assert not d["leads"] and d["msg"], "crowded taps must fail with a message"
+
+
+def test_rect_bar_two_terminal_default_is_unchanged():
+    """With n_terminals unset the bar is the plain 2-terminal channel it always was --
+    the N-terminal feature must not move the default device."""
+    g = fit("rect_bar", params={"width": 40.0, "length": 200.0})
+    assert [c["kind"] for c in g["contacts"]] == ["current", "current"]
+    d = G.generate_electrode_polys(Src(), TRI, pattern="rect_bar",
+                                   shape_params={"width": 40.0, "length": 200.0},
+                                   pads=aligned_pads(g), **KW)
+    assert d["leads"] and len(d["leads"]) == 2
+
+
 # ------------------------------------------------------------- the other shapes
 
 def test_ribbon_neck_is_narrower_than_its_bar():

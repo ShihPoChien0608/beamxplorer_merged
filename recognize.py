@@ -281,7 +281,7 @@ ELECTRODE_PATTERNS = {
     "3-term FET (1⊥2)": "fet3",            # 2 parallel + 1 perpendicular (autodraw)
     "Hall bar (transverse)": "hall",       # 1 longitudinal + 2 transverse pairs (6)
     "Hall bar + etch": "hallbar",          # etched channel (L/W>=3) + current + Hall arms
-    "Rectangle bar + etch": "rect_bar",    # plain uniform-width channel, 2 end contacts
+    "Rectangle bar + etch": "rect_bar",    # uniform-width channel; 2 current ends + N-2 edge taps
     "van der Pauw cross + etch": "cross",  # Greek cross, 4 arm-tip contacts
     "Nanoribbon + etch": "ribbon",         # rectangle bar pinched to a narrow neck
     "Corbino disc + etch": "corbino",      # annular channel, radial current (slotted)

@@ -1194,9 +1194,15 @@ def _shape_hallbar(v, ctx):
 def _shape_rect_bar(v, ctx):
     p = ctx["params"]
     from . import hallbar
+    # Voltage taps: the edge gap comes from the routing gap (``ctx["gap"]``, the same G the
+    # N-term FET spaces its contacts by) and the tap width from the wire width -- so a
+    # rectangle bar's taps space exactly like an fetn's contacts. n_terminals == 2 keeps the
+    # plain 2-terminal bar.
     return hallbar.fit_rect_bar_in_triangle(
         v, width=p.get("width", ctx["channel_w"]), length=p.get("length"),
-        aspect=float(p.get("aspect", 3.0)), margin=ctx["margin"])
+        aspect=float(p.get("aspect", 3.0)), margin=ctx["margin"],
+        n_terminals=int(round(ctx.get("n_terminals", 2) or 2)),
+        tap_w=ctx.get("W"), tap_gap=ctx.get("gap"))
 
 
 def _shape_cross(v, ctx):
@@ -1292,6 +1298,7 @@ def _gen_etched(v, pads, wire_px, gap_px, overhang_px, wide_mult, obstacles=None
         return fail(f"unknown etch shape '{shape}'")
     ctx = {"W": W, "margin": max(3.0, 1.5 * W), "params": dict(shape_params or {}),
            "channel_w": (float(channel_w) if channel_w and channel_w > 0 else None),
+           "gap": (float(gap_px) if gap_px and gap_px > 0 else None),
            "n_terminals": n_terminals, "hall_pairs": hall_pairs, "hall_spacing": hall_spacing}
     g = spec["fit"](v, ctx)
     if g is None:

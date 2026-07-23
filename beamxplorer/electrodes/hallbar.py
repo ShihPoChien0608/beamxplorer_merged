@@ -212,32 +212,70 @@ def _long_edge(v):
 
 # ------------------------------------------------------------------ rectangle bar
 
-def rect_bar_geometry(center, direction, L, W):
-    """Plain rectangular channel: a bar of length ``L`` along unit ``direction`` and width
-    ``W``, with ONE current contact at each end spanning the full channel width. This is the
-    Hall bar without the transverse voltage arms -- a 2-terminal etched channel, the simplest
-    way to force a UNIFORM channel width (and hence a defined L/W) out of a ragged flake.
+def rect_bar_geometry(center, direction, L, W, *, n_terminals=2, tap_w=None,
+                      tap_gap=None, tap_side=1.0):
+    """Rectangular channel: a bar of length ``L`` along unit ``direction`` and width ``W``, with
+    ONE current contact at each end spanning the full channel width. This is the Hall bar
+    without the transverse voltage arms -- the simplest way to force a UNIFORM channel width
+    (and hence a defined L/W) out of a ragged flake.
 
-    Returns the standard shape dict (``protect`` = the bar to keep, ``contacts`` = the 2 end
-    terminals)."""
+    ``n_terminals`` >= 3 adds ``n_terminals - 2`` narrow VOLTAGE taps evenly spaced along ONE
+    long edge (the ``+tap_side`` side, into the flake by default) -- a linear multi-probe bar
+    for 4-/6-probe longitudinal resistance. The Hall bar covers the transverse (opposite-pair)
+    case; this is the same-side case. ``tap_w`` is each tap's width along the bar (default
+    ``0.25 W``); ``tap_gap`` sets the EDGE-to-edge gap between adjacent taps, so the centre
+    pitch is ``tap_w + tap_gap`` -- the same ``W + G`` spacing rule the N-term FET uses --
+    while ``None`` fills the central 60% of the bar. The tap span is capped to keep the
+    outermost taps clear of the full-width end contacts.
+
+    ``n_terminals == 2`` (the default) reproduces the plain 2-terminal bar exactly -- the taps
+    are the only addition, and they are never part of ``protect``, so a bar that fitted before
+    fits identically now.
+
+    Returns the standard shape dict (``protect`` = the bar to keep, ``contacts`` = the end
+    terminals then the taps)."""
     c = np.asarray(center, float); d = _unit(direction); p = np.array([-d[1], d[0]])
     L = float(L); W = float(W)
     bar = _rect(c, d, p, L, W)
     contacts = [{"anchor": c + (L / 2.0) * d, "outDir": d, "kind": "current", "width": W},
                 {"anchor": c - (L / 2.0) * d, "outDir": -d, "kind": "current", "width": W}]
+    m = max(0, int(round(n_terminals)) - 2)             # voltage taps to add
+    if m > 0:
+        tw = float(tap_w) if tap_w and tap_w > 0 else max(2.0, 0.25 * W)
+        s = 1.0 if tap_side >= 0 else -1.0
+        edge = c + s * (W / 2.0) * p                     # the chosen long edge line
+        if m == 1:
+            us = [0.0]                                   # a lone tap sits at mid-bar
+        else:
+            usable = max(0.0, L - 1.6 * W)               # leave room for the end contacts
+            max_sp = usable / (m - 1)
+            if tap_gap is not None and tap_gap > 0:
+                sp = min(tw + float(tap_gap), max_sp)    # pitch = tap_w + gap (fetn-like)
+            else:
+                sp = min(0.6 * L / (m - 1), max_sp)      # fill the central 60%
+            us = [(i - (m - 1) / 2.0) * sp for i in range(m)]
+        for u in us:
+            contacts.append({"anchor": edge + u * d, "outDir": s * p,
+                             "kind": "voltage", "width": tw})
     return {"bar": bar, "protect": [bar], "contacts": contacts, "L": L, "W": W,
-            "center": c, "dir": d}
+            "center": c, "dir": d, "n_terminals": 2 + m}
 
 
 def fit_rect_bar_in_triangle(v, *, width=None, length=None, aspect=3.0, margin=3.0,
-                             min_width=8.0):
+                             min_width=8.0, n_terminals=2, tap_w=None, tap_gap=None):
     """Inscribe a rectangular bar in triangle ``v`` (3x2), along its LONGEST edge.
 
     ``width`` / ``length`` (px) pin those dimensions; whichever is left ``None`` is derived
     (from ``aspect`` = L/W) or swept for the largest that fits. Pinning BOTH means an exact
     bar: it is placed if it fits anywhere along the edge and ``None`` is returned if it does
     not -- an honest failure beats silently shrinking a bar the user asked for by size.
-    ``margin`` px is kept inside the flake. Returns a :func:`rect_bar_geometry` dict or None."""
+    ``margin`` px is kept inside the flake.
+
+    ``n_terminals`` / ``tap_w`` / ``tap_gap`` are passed straight to
+    :func:`rect_bar_geometry` to add edge voltage taps. They do NOT change which bar fits:
+    the taps are not part of ``protect``, so the fit is decided by the bar alone and a bar
+    that fitted as 2-terminal fits identically at any N. Returns a
+    :func:`rect_bar_geometry` dict or None."""
     v = np.asarray(v, float)
     a, b, d, p = _long_edge(v)
     edge_len = float(np.hypot(*(b - a)))
@@ -254,7 +292,8 @@ def fit_rect_bar_in_triangle(v, *, width=None, length=None, aspect=3.0, margin=3
         if L <= 0 or W < min_width:
             continue
         for off in (W / 2.0 + margin) * np.array([1.0, 1.35, 0.75, 1.7, 2.1, 0.5]):
-            g = rect_bar_geometry((a + b) / 2.0 + off * p, d, L, W)
+            g = rect_bar_geometry((a + b) / 2.0 + off * p, d, L, W,
+                                  n_terminals=n_terminals, tap_w=tap_w, tap_gap=tap_gap)
             if _all_inside(g, v, margin):
                 return g
     return None
