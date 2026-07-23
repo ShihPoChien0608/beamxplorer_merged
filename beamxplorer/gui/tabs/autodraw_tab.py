@@ -106,12 +106,13 @@ def _try_import_autodraw():
         from beamxplorer.electrodes import gdsexport
         from beamxplorer.electrodes import smartselect
         from beamxplorer.electrodes import scan
+        from beamxplorer.electrodes import census
         from beamxplorer.electrodes.geometry import offset_polyline
     except Exception:
         return None
     mods = {"np": np, "Image": Image, "ad": ad, "project": project,
             "offset_polyline": offset_polyline, "gdsexport": gdsexport,
-            "smartselect": smartselect, "scan": scan,
+            "smartselect": smartselect, "scan": scan, "census": census,
             "pipeline": pipeline, "pads": pads, "gen": gen, "io": io,
             # NOTE: no raw "detect_contact_pads" entry on purpose. Its min-area
             # gate is RELATIVE to the array handed to it, so calling it on a
@@ -210,20 +211,30 @@ _METAL_PATTERNS = [
 # rather than the rich generator.
 _LEGACY_PATTERNS = [("3-term T (classic)", "3term")]
 
-# Etched shapes whose fitter takes the Channel-width field as its default
-# width / arm width (the generator's ctx["channel_w"]). The Hall bar sizes
-# itself from its aspect instead, and the Corbino from its radii. The rectangle
-# bar has its OWN "Shape width" field (below), so it is not here -- one width
-# control per shape, not two.
-_CHANW_SHAPES = ("cross", "ribbon")
+# NOTE: the ETCHED shapes no longer offer the Channel-width field. Each now has its
+# own dimension field (Shape width, Arm width), and showing channel width as well
+# would be two controls driving one number -- the confusion this file already had
+# for the rectangle bar. The ENGINE keeps ctx["channel_w"] as a fallback for
+# headless callers (`p.get("width", ctx["channel_w"])`); only the GUI stopped
+# offering it there. Channel width remains a real control for fet2 / fetn, whose
+# etched channel has no other field.
 
 # shape_params key -> (field attr, patterns that use it, value is a LENGTH).
 # Lengths are entered in µm and converted to px; ratios and angles are not.
 # "cross" is included for "length" because its fitter reads
 # ``arm_len``, falling back to ``length``.
+#: Every etched shape, for the params that apply to all of them (edge clearance,
+#: minimum feature). A literal because _SHAPE_PARAMS is built at import, before the
+#: engine is loaded -- test_every_etch_shape_takes_the_shared_params guards the drift.
+_ETCH_SHAPES_GUI = ("hallbar", "rect_bar", "cross", "ribbon", "corbino")
+
 _SHAPE_PARAMS = [
-    ("length", "_shape_len", ("rect_bar", "cross", "ribbon"), True),
-    ("width", "_shape_width", ("rect_bar",), True),
+    ("length", "_shape_len", ("hallbar", "rect_bar", "cross", "ribbon"), True),
+    ("width", "_shape_width", ("hallbar", "rect_bar", "ribbon"), True),
+    ("arm_len", "_arm_len", ("hallbar",), True),
+    ("arm_w", "_arm_w", ("hallbar", "cross"), True),
+    ("margin", "_etch_clear", _ETCH_SHAPES_GUI, True),
+    ("min_width", "_min_feat", _ETCH_SHAPES_GUI, True),
     ("aspect", "_shape_aspect", ("hallbar", "rect_bar", "ribbon"), False),
     ("neck_w", "_neck_w", ("ribbon",), True),
     ("neck_len", "_neck_len", ("ribbon",), True),
@@ -343,6 +354,11 @@ class AutoDrawTab(Tab):
         # walks `_route_queue` through the ordinary route path, one at a time,
         # so every device still sees the ones before it as obstacles.
         self._candidates = []       # list[scan.Target]
+        # Alignment layer: feature OUTLINES thresholded from the scanned/loaded
+        # image (substrate grid, pads, cross-marks), in full-frame px. They ride
+        # GDS layer 63 on export so the maskless-litho tool can register to the
+        # real substrate. Image-derived, not device geometry -- kept separate.
+        self._align_polys = []
         self._route_queue = []      # candidates Route-all has yet to route
         self._routing_all = False   # a Route-all batch is in flight
         self._routed_all_n = 0      # device count that batch would reach if all ok
@@ -382,6 +398,7 @@ class AutoDrawTab(Tab):
         self._build_runstrip(rbody)
         self._build_find(rbody)     # collapsed: whole-frame target scan
         self._build_calib(rbody)    # collapsed: measure a line -> set µm/px
+        self._build_align(rbody)    # collapsed: image -> alignment layer (GDS 63)
         self._build_scan(rbody)     # collapsed, last: setup, not the main path
         self._side_wheel()          # the column is built; give it a mouse wheel
         self._update_gate()         # panel starts at step 1, not falsely live
@@ -706,6 +723,120 @@ class AutoDrawTab(Tab):
                   "endpoints stay draggable; Esc leaves the mode.",
                   style="Muted.TLabel", wraplength=240,
                   justify="left").pack(anchor="w", pady=(T.PAD_S, 0))
+
+    _ALIGN_HI = "#38BDF8"       # alignment-layer outlines on the canvas (GDS 63)
+
+    def _build_align(self, parent):
+        """Turn the scanned / loaded image into an ALIGNMENT layer.
+
+        Thresholds the substrate's own features (the bright grid squares / pads /
+        cross-marks) into outlines and rides them out on GDS layer 63, so the
+        maskless-litho tool can register the pattern to the real chip -- the
+        pre-scan-then-align workflow (see docs/resist_contrast.md). Reuses the
+        engine's `census.polygonize_threshold`, the same routine the recognition
+        GUI uses, so the two produce the identical layer."""
+        sec = self._collapsible(
+            parent, "Alignment Layer",
+            "Threshold the image's own features onto GDS layer 63 for registration",
+            expanded=False)
+        sec.pack(fill="x", pady=(T.PAD_L, 0))
+        self._align_sec = sec
+        self._align_thresh = W.LabeledField(sec.body, "Threshold", unit="0-1",
+                                            width=8, initial="")
+        self._align_thresh.pack(fill="x")
+        self._align_bright = tk.BooleanVar(value=True)
+        ttk.Checkbutton(sec.body, text="Bright features (uncheck for dark marks)",
+                        variable=self._align_bright,
+                        style="TCheckbutton").pack(anchor="w", pady=(T.PAD_S, 0))
+        self._align_view_only = tk.BooleanVar(value=False)
+        ttk.Checkbutton(sec.body, text="Current view only (else whole frame)",
+                        variable=self._align_view_only,
+                        style="TCheckbutton").pack(anchor="w")
+        brow = ttk.Frame(sec.body, style="Card.TFrame")
+        brow.pack(fill="x", pady=(T.PAD_S, 0))
+        ttk.Button(brow, text="Generate from image", style="Accent.TButton",
+                   command=self._gen_align).pack(side="left")
+        ttk.Button(brow, text="Clear", style="TButton",
+                   command=self._clear_align).pack(side="left", padx=(T.PAD, 0))
+        self._align_lbl = ttk.Label(sec.body, text="No alignment features yet.",
+                                    style="Muted.TLabel", wraplength=240,
+                                    justify="left")
+        self._align_lbl.pack(anchor="w", pady=(T.PAD_S, 0))
+        # The other registration mechanism: local cross fiducials around each
+        # routed device (GDS 63 too). Independent of the image-derived features.
+        self._align_marks_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(sec.body, text="Also add local marks around each device",
+                        variable=self._align_marks_var,
+                        style="TCheckbutton").pack(anchor="w", pady=(T.PAD_S, 0))
+
+    def _gen_align(self):
+        """Threshold the image into alignment-layer outlines (blank = Otsu auto)."""
+        if self._img is None:
+            self._set_status("Load or grab a frame first", T.AMBER)
+            return
+        census = self._mods.get("census")
+        if census is None:
+            self._set_status("Alignment layer unavailable in this build", T.AMBER)
+            return
+        np = self._mods["np"]
+        try:
+            thr = self._opt_float(self._align_thresh)
+        except ValueError:
+            self._set_status("Threshold must be a number in 0-1 (or blank)", T.RED)
+            return
+        h, w = self._img.shape[:2]
+        if self._align_view_only.get() and self._view is not None:
+            x0, y0, x1, y1 = self._view
+            x0 = max(0, int(x0)); y0 = max(0, int(y0))
+            x1 = min(w, int(x1)); y1 = min(h, int(y1))
+        else:
+            x0, y0, x1, y1 = 0, 0, w, h
+        if x1 - x0 < 8 or y1 - y0 < 8:
+            self._set_status("Alignment: region too small — zoom out or pan in", T.AMBER)
+            return
+        # Memory-bound the read to a ~2000 px long side, then scale the polys back
+        # to full-frame px -- the same bound the recognition GUI uses so neither
+        # loads a full ~129 MP frame.
+        step = max(1, int(max(x1 - x0, y1 - y0) / 2000))
+        crop = np.asarray(self._img[y0:y1:step, x0:x1:step])
+        gray = crop if crop.ndim == 2 else crop[..., :3].mean(axis=2)
+        bright = bool(self._align_bright.get())
+        polys = census.polygonize_threshold(gray, thr, bright=bright,
+                                            min_area=20, approx_tol=1.5)
+        scaled = [np.asarray(p, float) * step + np.array([x0, y0], float)
+                  for p in polys]
+        self._align_polys = scaled
+        self._repaint()
+        self._align_lbl.configure(
+            text=(f"{len(scaled)} feature(s) on the alignment layer (GDS 63), "
+                  f"from the {'bright' if bright else 'dark'} threshold. They "
+                  f"export with the devices.") if scaled
+            else "No features found — try the other polarity or a set threshold.",
+            foreground=T.INK_SECONDARY if scaled else T.AMBER)
+        self._set_status(
+            f"Alignment layer: {len(scaled)} feature(s)" if scaled
+            else "Alignment: no features at that threshold",
+            T.GREEN if scaled else T.AMBER)
+
+    def _clear_align(self):
+        self._align_polys = []
+        self._repaint()
+        self._align_lbl.configure(text="No alignment features yet.",
+                                  foreground=T.MUTED)
+        self._set_status("Alignment layer cleared", T.MUTED)
+
+    def _draw_align(self):
+        """The image-derived alignment outlines on the canvas. Tagged 'alignui',
+        like the other non-device overlays, so the layer accounting never counts
+        them as metal."""
+        t = self._img_to_canvas
+        for poly in self._align_polys:
+            pts = []
+            for vx, vy in poly:
+                pts += list(t(float(vx), float(vy)))
+            if len(pts) >= 6:
+                self.canvas.create_polygon(pts, outline=self._ALIGN_HI, fill="",
+                                           width=1, tags="alignui")
 
     def _do_find(self):
         """Scan the loaded frame for candidate targets. Off the Tk thread: a big
@@ -1140,8 +1271,9 @@ class AutoDrawTab(Tab):
                   "the rectangle bar (2 current ends + N-2 edge taps).",
         "_hallpairs": "Number of transverse voltage-probe pairs on the etched Hall bar "
                       "(gives 2 + 2N terminals).",
-        "_chanw": "Etched channel / arm width for the cross and ribbon, in µm. Blank = "
-                  "auto-fit the largest that fits.",
+        "_chanw": "Width of the etched channel under a plain FET's contacts, in µm. "
+                  "Blank = no channel etch. The etched SHAPES set their width with "
+                  "their own Shape width / Arm width fields instead.",
         "_hallspace": "Centre-to-centre spacing of the Hall bar's transverse pairs, in "
                       "µm. Blank = fill the central 60% of the bar.",
         "_rot": "Rotate the whole electrode pattern, in degrees.",
@@ -1153,12 +1285,25 @@ class AutoDrawTab(Tab):
                  "rather than rejecting the route (1 = on).",
         "_avoid": "Route leads around detected particles / debris on the substrate "
                   "(1 = on).",
-        "_shape_len": "Length of the etched shape (bar, cross arm, ribbon), in µm. "
-                      "Blank = auto-fit the largest that fits.",
-        "_shape_width": "Width of the etched rectangle bar's channel, in µm. Blank = "
-                        "auto-fit.",
+        "_shape_len": "Length of the etched shape's channel (Hall bar, rectangle bar, "
+                      "ribbon) or the cross's arm span, in µm. Blank = auto-fit the "
+                      "largest that fits.",
+        "_shape_width": "Width of the etched channel (Hall bar, rectangle bar, ribbon), "
+                        "in µm. Blank = derive it from the aspect ratio. Pin BOTH length "
+                        "and width and the shape is placed exactly or refused -- never "
+                        "silently shrunk.",
+        "_arm_len": "How far each transverse voltage arm protrudes from the Hall bar's "
+                    "channel, in µm. Blank = 0.6 x the channel width.",
+        "_arm_w": "Width of a transverse voltage arm (Hall bar) or of a cross arm, in µm. "
+                  "Blank = 0.3 x the channel width (Hall bar) / a third of the arm span "
+                  "(cross).",
+        "_etch_clear": "Clearance the etched shape keeps to the flake's edge, in µm. "
+                       "Blank = 1.5 x the wire width. Raise it if the flake edge is ragged.",
+        "_min_feat": "Smallest channel / arm width the fitter may produce, in µm. A shape "
+                     "that would come out narrower is REFUSED rather than fitted. Blank = "
+                     "the shape's own floor.",
         "_shape_aspect": "Length-to-width ratio used when the etched shape is auto-sized "
-                         "(>= 3 recommended).",
+                         "(>= 3 recommended). Ignored once length and width are both set.",
         "_neck_w": "Width of the nanoribbon's central constriction, in µm.",
         "_neck_len": "Length of the nanoribbon's constriction, in µm.",
         "_r_out": "Outer radius of the Corbino disc's annular channel, in µm.",
@@ -1220,6 +1365,10 @@ class AutoDrawTab(Tab):
         # the right default — so these start empty and stay empty unless asked.
         self._shape_len = W.LabeledField(body, "Shape length", unit="µm", width=8, initial="")
         self._shape_width = W.LabeledField(body, "Shape width", unit="µm", width=8, initial="")
+        self._arm_len = W.LabeledField(body, "Arm length", unit="µm", width=8, initial="")
+        self._arm_w = W.LabeledField(body, "Arm width", unit="µm", width=8, initial="")
+        self._etch_clear = W.LabeledField(body, "Edge clearance", unit="µm", width=8, initial="")
+        self._min_feat = W.LabeledField(body, "Min feature", unit="µm", width=8, initial="")
         self._shape_aspect = W.LabeledField(body, "Shape aspect", unit="L/W", width=8, initial="")
         self._neck_w = W.LabeledField(body, "Neck width", unit="µm", width=8, initial="")
         self._neck_len = W.LabeledField(body, "Neck length", unit="µm", width=8, initial="")
@@ -1238,13 +1387,37 @@ class AutoDrawTab(Tab):
         self._etch_around = W.LabeledField(body, "Etch around target", unit="0/1", width=8, initial="0")
         self._etch_margin = W.LabeledField(body, "Etch margin", unit="µm", width=8, initial="12.5")
         self._etch_keep_metal = W.LabeledField(body, "Etch keeps metal", unit="0/1", width=8, initial="0")
-        # The MAIN panel keeps only what is tuned per flake, in this order.
+        # The MAIN panel keeps what is tuned PER DEVICE, in this order.
         # (field, patterns it applies to) — packed in this order when visible.
+        #
+        # Every shape DIMENSION lives here, not behind Settings: the size of the
+        # device is the thing an operator changes per flake, and burying it made
+        # the etched shapes look as though they had no dimensional control at all
+        # (the Hall bar genuinely had none until its L/W were added). Only the
+        # per-PROCESS limits and the set-once flags stay in Settings, below.
+        # Visibility is per-pattern, so no pattern shows more than ~11 rows.
         self._param_rows = [
+            # electrode basics
             (self._wire, ALL), (self._gap, ALL),
             (self._overhang, RICH), (self._widen, RICH),
+            # terminal counts
             (self._nterm, ("fetn", "rect_bar")),
             (self._hallpairs, ("hallbar",)),
+            # channel / body dimensions
+            (self._chanw, ("fet2", "fetn")),
+            (self._shape_len, ("hallbar", "rect_bar", "cross", "ribbon")),
+            (self._shape_width, ("hallbar", "rect_bar", "ribbon")),
+            (self._shape_aspect, ("hallbar", "rect_bar", "ribbon")),
+            # arm / probe dimensions
+            (self._arm_len, ("hallbar",)),
+            (self._arm_w, ("hallbar", "cross")),
+            (self._hallspace, ("hallbar",)),
+            # shape-specific dimensions
+            (self._neck_w, ("ribbon",)),
+            (self._neck_len, ("ribbon",)),
+            (self._r_out, ("corbino",)),
+            (self._r_in, ("corbino",)),
+            (self._slot_deg, ("corbino",)),
         ]
         # Set-and-forget params live behind the Settings button instead of
         # crowding the panel. They are still real LabeledFields parented here —
@@ -1252,19 +1425,12 @@ class AutoDrawTab(Tab):
         # the prefs round-trip keep working untouched. The dialog just mounts
         # entries bound to those same vars.
         # (field, patterns, label, unit). A "0/1" unit renders as a checkbox.
+        # What is LEFT here is deliberately not geometry: process limits that
+        # belong to the resist/tool rather than the device, and set-once flags.
         self._settings_rows = [
-            # channel width is also the default width/arm width of the etched
-            # shapes that have one (the generator's ctx["channel_w"])
-            (self._chanw, ("fet2", "fetn") + _CHANW_SHAPES, "Channel width", "µm"),
-            (self._shape_len, ("rect_bar", "cross", "ribbon"), "Shape length", "µm"),
-            (self._shape_width, ("rect_bar",), "Shape width", "µm"),
-            (self._shape_aspect, ("hallbar", "rect_bar", "ribbon"), "Shape aspect", "L/W"),
-            (self._neck_w, ("ribbon",), "Neck width", "µm"),
-            (self._neck_len, ("ribbon",), "Neck length", "µm"),
-            (self._r_out, ("corbino",), "Outer radius", "µm"),
-            (self._r_in, ("corbino",), "Inner radius", "µm"),
-            (self._slot_deg, ("corbino",), "Slot angle", "deg"),
-            (self._hallspace, ("hallbar",), "Hall spacing", "µm"),
+            # Process limits — a property of the process, not of this device.
+            (self._etch_clear, _ETCH_SHAPES_GUI, "Edge clearance", "µm"),
+            (self._min_feat, _ETCH_SHAPES_GUI, "Min feature", "µm"),
             (self._rot, ("fet2", "fetn"), "Rotation", "deg"),
             (self._padthresh, RICH, "Pad thresh", ""),
             (self._timeout, RICH, "Timeout", "s"),
@@ -1809,9 +1975,10 @@ class AutoDrawTab(Tab):
         return lm
 
     def _export_gds(self):
-        """Write the placed devices to a layered GDS."""
-        if not self._devices:
-            self.bridge.log("Nothing to export — route a device first", "warn")
+        """Write the placed devices (and any alignment layer) to a layered GDS."""
+        if not self._devices and not self._align_polys:
+            self.bridge.log("Nothing to export — route a device or generate an "
+                            "alignment layer first", "warn")
             self._set_status("Nothing to export", T.AMBER)
             return
         try:
@@ -1841,10 +2008,15 @@ class AutoDrawTab(Tab):
         targets = [getattr(d["res"], "triangle", None) for d in self._devices] \
             if tgt_layer["gds"] else []
         targets = [t for t in targets if t is not None]
+        # Image-derived alignment features -> layer 63; plus optional local cross
+        # fiducials around each device.
+        align_polys = list(self._align_polys) or None
+        align_marks = bool(self._align_marks_var.get())
         self._set_status("Writing GDS…", T.AMBER)
 
         def build():
             return gx.export_gds(path, sets, ppu, targets=targets,
+                                 align_polys=align_polys, align_marks=align_marks,
                                  layer_map=lm, cell_name="AUTODRAW")
 
         self.bridge.run_compute(build, on_done=self._exported,
@@ -2016,6 +2188,8 @@ class AutoDrawTab(Tab):
         self._render_view()
         for dev in self._devices:
             self._draw_overlays(dev["res"])
+        if self._align_polys:               # image-derived alignment outlines
+            self._draw_align()
         if self._candidates:                # found-but-not-yet-routed outlines
             self._draw_candidates()
         if self._pending is not None:       # the target + its corner handles
@@ -2301,6 +2475,9 @@ class AutoDrawTab(Tab):
     # "leave whatever the last pattern put there".
     _PREF_FIELDS_OPT = [("shape_len_um", "_shape_len"),
                         ("shape_width_um", "_shape_width"),
+                        ("arm_len_um", "_arm_len"), ("arm_w_um", "_arm_w"),
+                        ("etch_clear_um", "_etch_clear"),
+                        ("min_feat_um", "_min_feat"),
                         ("shape_aspect", "_shape_aspect"),
                         ("neck_w_um", "_neck_w"), ("neck_len_um", "_neck_len"),
                         ("r_out_um", "_r_out"), ("r_in_um", "_r_in"),

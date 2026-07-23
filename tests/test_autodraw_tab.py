@@ -114,6 +114,7 @@ def tab(cockpit):
     t._last_tri = None
     t._pending = None
     t._candidates = []
+    t._align_polys = []
     t._route_queue = []
     t._routing_all = False
     t._tdrag = None
@@ -134,6 +135,11 @@ def tab(cockpit):
     t._one_step_var.set(False)          # two-step is the default
     t._scan_sec.set_open(False)         # collapsed, as it is built
     t._find_sec.set_open(False)
+    t._align_sec.set_open(False)
+    t._align_thresh.set("")
+    t._align_bright.set(True)
+    t._align_view_only.set(False)
+    t._align_marks_var.set(False)
     t._find_min.set("2")
     t._find_max.set("0")
     t._find_cls.set("")
@@ -143,7 +149,8 @@ def tab(cockpit):
     t._restore_layers([{k: lay[k] for k in ("key", "color", "visible",
                                             "gds_num")}
                        for lay in t._default_layers()])
-    for field in (t._shape_len, t._shape_width, t._shape_aspect, t._neck_w,
+    for field in (t._shape_len, t._shape_width, t._arm_len, t._arm_w,
+                  t._etch_clear, t._min_feat, t._shape_aspect, t._neck_w,
                   t._neck_len, t._r_out, t._r_in, t._slot_deg, t._vpad_size,
                   t._vpad_dist):
         field.set("")
@@ -788,6 +795,69 @@ def test_the_exported_file_uses_the_reassigned_layer(tab, cockpit, monkeypatch,
     assert 6 not in layers, "the default lead layer should be gone"
 
 
+# ----------------------------------------------- alignment layer from the image
+
+def _bright_square_img(np, side=200, lo=40, hi=160):
+    """A dark frame with one bright square -- one thresholdable feature."""
+    im = np.zeros((side, side), np.uint8)
+    im[lo:hi, lo:hi] = 255
+    return im
+
+
+def test_alignment_layer_from_image_exports_to_layer_63(tab, cockpit, monkeypatch,
+                                                        tmp_path):
+    """The scanned/loaded image's own features become the GDS alignment layer (63),
+    the registration reference for the maskless-litho tool."""
+    app, root = cockpit
+    np = tab._mods["np"]
+    tab._img = _bright_square_img(np)
+    tab._view = [0.0, 0.0, 200.0, 200.0]
+
+    tab._align_bright.set(True)
+    tab._gen_align()
+    assert len(tab._align_polys) >= 1, "a bright square must yield an alignment feature"
+
+    out = tmp_path / "align.gds"
+    _no_dialogs(tab, monkeypatch, out)
+    _place(tab, edited=False)                    # a device rides alongside the layer
+    done = []
+    monkeypatch.setattr(tab, "_exported", lambda r: done.append(r))
+    tab._export_gds()
+    _pump(root, lambda: done, what="gds export")
+    layers = {rec[0] for rec in gx.read_gds(str(out))}
+    assert 63 in layers, f"the alignment layer (63) is missing: {layers}"
+
+
+def test_alignment_layer_exports_with_no_device(tab, cockpit, monkeypatch, tmp_path):
+    """The alignment layer is a registration reference in its own right: exporting
+    it must NOT require a routed device."""
+    app, root = cockpit
+    np = tab._mods["np"]
+    tab._img = _bright_square_img(np)
+    tab._view = [0.0, 0.0, 200.0, 200.0]
+    tab._gen_align()
+    assert tab._align_polys and not tab._devices
+
+    out = tmp_path / "align_only.gds"
+    _no_dialogs(tab, monkeypatch, out)
+    done = []
+    monkeypatch.setattr(tab, "_exported", lambda r: done.append(r))
+    tab._export_gds()
+    _pump(root, lambda: done, what="align-only gds export")
+    assert out.exists() and out.stat().st_size > 0
+    assert 63 in {rec[0] for rec in gx.read_gds(str(out))}
+
+
+def test_clear_alignment_layer_empties_it(tab):
+    np = tab._mods["np"]
+    tab._img = _bright_square_img(np)
+    tab._view = [0.0, 0.0, 200.0, 200.0]
+    tab._gen_align()
+    assert tab._align_polys
+    tab._clear_align()
+    assert tab._align_polys == []
+
+
 # ------------------------------------------------- patterns + generator kwargs
 
 def test_every_etched_shape_is_offered(tab):
@@ -866,6 +936,35 @@ def test_rect_bar_exposes_length_width_and_n_terminals(tab):
     tab._shape_width.set("")
     assert "width" not in (tab._read_params()["shape_params"] or {})
     for f in (tab._shape_len, tab._shape_width):
+        f.set("")
+
+
+def test_hall_bar_exposes_its_channel_and_arm_dimensions(tab):
+    """The Hall bar used to be sized ONLY by aspect — no way to ask for a given L x W.
+    Length/width/arm dimensions now reach shape_params (ppu = 2 px/µm in the fixture)."""
+    _set_pattern(tab, "hallbar")
+    tab._shape_len.set("75")
+    tab._shape_width.set("20")
+    tab._arm_len.set("6")
+    tab._arm_w.set("2.5")
+    assert tab._read_params()["shape_params"] == {
+        "length": 150.0, "width": 40.0, "arm_len": 12.0, "arm_w": 5.0}
+    for f in (tab._shape_len, tab._shape_width, tab._arm_len, tab._arm_w):
+        f.set("")
+
+
+def test_edge_clearance_and_min_feature_apply_to_every_etched_shape(tab):
+    """Both are process limits, not per-shape quirks, so every etched shape offers them."""
+    from beamxplorer.gui.tabs import autodraw_tab as ADT
+    assert set(ADT._ETCH_SHAPES_GUI) == set(gen.ETCH_SHAPES), (
+        "the shared-param shape list has drifted from the engine registry")
+    for shape in gen.ETCH_SHAPES:
+        _set_pattern(tab, shape)
+        tab._etch_clear.set("4")
+        tab._min_feat.set("1.5")
+        sp = tab._read_params()["shape_params"]
+        assert sp["margin"] == 8.0 and sp["min_width"] == 3.0, (shape, sp)
+    for f in (tab._etch_clear, tab._min_feat):
         f.set("")
 
 
