@@ -141,7 +141,8 @@ def _all_inside(geom, v, margin):
 
 
 def fit_hall_bar_in_triangle(v, *, n_pairs=2, aspect=3.0, margin=3.0, min_width=8.0,
-                             arm_len_frac=0.6, arm_w_frac=0.3, arm_spacing=None):
+                             arm_len_frac=0.6, arm_w_frac=0.3, arm_spacing=None,
+                             width=None, length=None, arm_len=None, arm_w=None):
     """Inscribe the largest valid Hall bar in triangle ``v`` (3x2). The channel runs along
     the LONGEST edge; the bar+arms must fit inside (arms reach toward the two nearer edges).
     Shrinks length until the whole shape is inside, trying a few perpendicular offsets so
@@ -150,7 +151,15 @@ def fit_hall_bar_in_triangle(v, *, n_pairs=2, aspect=3.0, margin=3.0, min_width=
 
     ``aspect`` = L/W (>=3 recommended); ``margin`` px inside the flake. ``arm_spacing`` (px)
     sets the centre-to-centre distance between transverse pairs (clamped to fit the fitted
-    bar); ``None`` = fill the central 60% of L."""
+    bar); ``None`` = fill the central 60% of L.
+
+    ``width`` / ``length`` (px) pin the CHANNEL, on the same rule as
+    :func:`fit_rect_bar_in_triangle`: pinning both means an exact bar -- placed if it fits and
+    ``None`` returned if it does not, because quietly shrinking a bar asked for by size means
+    measuring a different device. Pinning one derives the other from ``aspect``; leaving both
+    ``None`` is the historical behaviour (sweep down from the longest edge), unchanged.
+    ``arm_len`` / ``arm_w`` (px) likewise pin the transverse voltage arms, which otherwise
+    follow ``arm_len_frac`` / ``arm_w_frac`` of the fitted W."""
     v = np.asarray(v, float); cen = v.mean(0)
     e = [(v[i], v[(i + 1) % 3]) for i in range(3)]
     (a, b) = max(e, key=lambda s: np.hypot(*(s[1] - s[0])))
@@ -159,17 +168,27 @@ def fit_hall_bar_in_triangle(v, *, n_pairs=2, aspect=3.0, margin=3.0, min_width=
         p = -p
     edge_len = float(np.hypot(*(b - a)))
 
-    for L in edge_len * np.array([0.72, 0.6, 0.5, 0.42, 0.34, 0.28, 0.22, 0.17]):
-        W = L / aspect
-        if W < min_width:                           # channel too narrow to be usable
-            return None
-        arm_len = arm_len_frac * W; arm_w = arm_w_frac * W
+    shrink = (0.72, 0.6, 0.5, 0.42, 0.34, 0.28, 0.22, 0.17)
+    if width is not None and length is not None:
+        cands = [(float(length), float(width))]           # exact bar: fits or fails
+    elif width is not None:
+        cands = [(edge_len * f, float(width)) for f in shrink]
+    elif length is not None:
+        cands = [(float(length), float(length) / aspect * f) for f in (1.0, 0.85, 0.7, 0.55)]
+    else:                                                 # historical sweep, unchanged
+        cands = [(edge_len * f, edge_len * f / aspect) for f in shrink]
+
+    for (L, W) in cands:
+        if L <= 0 or W < min_width:                 # channel too narrow to be usable
+            continue
+        al = float(arm_len) if arm_len is not None else arm_len_frac * W
+        aw = float(arm_w) if arm_w is not None else arm_w_frac * W
         # total perpendicular half-extent (bar + arms) -> offset the bar so arms fit both ways
-        half_perp = W / 2.0 + arm_len
+        half_perp = W / 2.0 + al
         for off in (half_perp + margin) * np.array([1.0, 1.3, 0.7, 1.6, 0.4]):
             center = (a + b) / 2.0 + off * p
-            g = hall_bar_geometry(center, d, L, W, n_pairs=n_pairs, arm_w=arm_w,
-                                  arm_len=arm_len, arm_spacing=arm_spacing)
+            g = hall_bar_geometry(center, d, L, W, n_pairs=n_pairs, arm_w=aw,
+                                  arm_len=al, arm_spacing=arm_spacing)
             if _all_inside(g, v, margin):
                 return g
     return None

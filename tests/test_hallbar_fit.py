@@ -194,6 +194,55 @@ def test_rect_bar_tap_pitch_follows_wire_plus_gap():
     assert len(u3) == 1 and abs(float(np.dot(u3[0], d))) < 1e-6
 
 
+def test_hall_bar_auto_fit_is_unchanged_by_the_new_dimension_params():
+    """PARITY GUARD. The Hall bar is the one etched shape shared with the MATLAB port,
+    so leaving length/width/arm_len/arm_w unset must reproduce the historical sweep
+    exactly -- same L, same W = L/aspect."""
+    g = HB.fit_hall_bar_in_triangle(BIG, n_pairs=3, aspect=3.0, margin=9.0)
+    assert g is not None
+    assert g["L"] == pytest.approx(200.0, abs=1e-6)
+    assert g["W"] == pytest.approx(200.0 / 3.0, abs=1e-6)
+
+
+def test_hall_bar_honours_pinned_length_and_width():
+    """Pin both and the channel is exactly that -- the rectangle bar's rule, now the
+    Hall bar's too."""
+    g = HB.fit_hall_bar_in_triangle(BIG, length=150.0, width=40.0, margin=9.0)
+    assert g is not None
+    assert g["L"] == pytest.approx(150.0) and g["W"] == pytest.approx(40.0)
+    # Pin only the width and it is still honoured, with the length swept to fit.
+    only_w = HB.fit_hall_bar_in_triangle(BIG, width=30.0, margin=9.0)
+    assert only_w is not None and only_w["W"] == pytest.approx(30.0)
+
+
+def test_hall_bar_too_big_to_fit_fails_rather_than_shrinking():
+    """A pinned size is a promise: honour it or say no. Quietly returning a smaller bar
+    would mean the device measured is not the device asked for."""
+    assert HB.fit_hall_bar_in_triangle(BIG, length=5000.0, width=900.0,
+                                       margin=9.0) is None
+
+
+def test_hall_bar_arm_dimensions_are_settable():
+    """The transverse voltage arms were locked to 0.6W long / 0.3W wide."""
+    g = HB.fit_hall_bar_in_triangle(BIG, length=150.0, width=40.0, arm_len=12.0,
+                                    arm_w=5.0, margin=9.0)
+    assert g is not None
+    vol = [c for c in g["contacts"] if c["kind"] == "voltage"]
+    assert vol and all(c["width"] == pytest.approx(5.0) for c in vol)
+    d = np.asarray(g["dir"]); p = np.array([-d[1], d[0]])
+    reach = max(abs(float(np.dot(np.asarray(c["anchor"]) - g["center"], p)))
+                for c in vol)
+    assert reach == pytest.approx(40.0 / 2 + 12.0), "arm tip = W/2 + arm_len"
+
+
+def test_min_width_refuses_rather_than_fitting_a_narrower_channel():
+    """The minimum-feature floor is a process limit, so it must REFUSE, not shrink."""
+    assert HB.fit_hall_bar_in_triangle(BIG, aspect=3.0, margin=9.0,
+                                       min_width=100.0) is None
+    assert HB.fit_hall_bar_in_triangle(BIG, aspect=3.0, margin=9.0,
+                                       min_width=8.0) is not None
+
+
 def test_rect_bar_taps_do_not_change_which_bar_fits():
     """The taps are not part of ``protect``, so the fit is decided by the bar alone:
     a 2-terminal bar and a 6-terminal bar of the same size are the identical bar,

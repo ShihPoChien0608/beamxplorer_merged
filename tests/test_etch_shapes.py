@@ -163,6 +163,44 @@ def test_channel_w_drives_the_bar_width_without_shape_params():
     assert g is not None and abs(g["W"] - 30.0) < 1e-6
 
 
+@pytest.mark.parametrize("name", SHAPES)
+def test_min_width_gate_refuses_every_shape(name):
+    """`min_width` is a process floor: a shape that would come out narrower must be
+    REFUSED, for every shape, not silently fitted."""
+    assert fit(name, params={"min_width": 400.0}) is None
+    assert fit(name) is not None, "the same flake fits without the gate"
+
+
+@pytest.mark.parametrize("name", SHAPES)
+def test_edge_clearance_is_honoured_by_every_fitter(name):
+    """Demand more clearance to the flake edge than the flake can give and no shape
+    may fit -- the fitters must all respect the margin they are handed."""
+    assert fit(name, margin=400.0) is None
+    assert fit(name) is not None, "the same flake fits at the normal clearance"
+
+
+def test_edge_clearance_shape_param_reaches_the_generator():
+    """The GUI sets clearance as a shape_param; _gen_etched turns it into the ctx margin
+    every shape reads. Without that wiring the field would silently do nothing, so this
+    goes through the real generator rather than calling a fitter directly."""
+    pads = aligned_pads(fit("rect_bar"))
+    ok = G.generate_electrode_polys(Src(), TRI, pattern="rect_bar", pads=pads, **KW)
+    assert ok["leads"], ok["msg"]
+    tight = G.generate_electrode_polys(Src(), TRI, pattern="rect_bar", pads=pads,
+                                       shape_params={"margin": 400.0}, **KW)
+    assert not tight["leads"] and tight["msg"], "a huge clearance must refuse"
+
+
+def test_hall_bar_dimensions_reach_the_fitter_through_the_registry():
+    """The adapter must forward the new dimension params, or the GUI fields do nothing."""
+    g = fit("hallbar", params={"length": 150.0, "width": 40.0,
+                               "arm_len": 12.0, "arm_w": 5.0})
+    assert g is not None
+    assert g["L"] == pytest.approx(150.0) and g["W"] == pytest.approx(40.0)
+    vol = [c for c in g["contacts"] if c["kind"] == "voltage"]
+    assert vol and all(c["width"] == pytest.approx(5.0) for c in vol)
+
+
 def test_rect_bar_n_terminal_routes_current_ends_plus_edge_taps():
     """N electrodes on a rectangle bar: 2 current contacts at the ends + N-2 voltage
     taps evenly along ONE edge, each routed to its own pad. The kept material stays a

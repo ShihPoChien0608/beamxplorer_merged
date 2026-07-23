@@ -1179,6 +1179,13 @@ def _bbox_exposure(v, extra=(), margin=8.0):
 # the caller's ``shape_params`` dict (per-shape geometry overrides; all optional -- anything
 # left out is auto-fitted to the largest that fits).
 
+def _mw(ctx):
+    """``min_width`` as kwargs, or nothing -- each fitter keeps its OWN default floor (8 px
+    for the bars, 6 for the cross/Corbino), so an unset field must not flatten them to one."""
+    v = ctx["params"].get("min_width")
+    return {} if v is None else {"min_width": float(v)}
+
+
 def _shape_hallbar(v, ctx):
     from . import hallbar
     p = ctx["params"]
@@ -1188,7 +1195,9 @@ def _shape_hallbar(v, ctx):
         n_pairs = 2 if int(round(ctx["n_terminals"])) >= 6 else 1      # legacy fallback
     return hallbar.fit_hall_bar_in_triangle(
         v, n_pairs=n_pairs, aspect=float(p.get("aspect", 3.0)), margin=ctx["margin"],
-        arm_spacing=ctx["hall_spacing"])
+        arm_spacing=ctx["hall_spacing"],
+        width=p.get("width"), length=p.get("length"),
+        arm_len=p.get("arm_len"), arm_w=p.get("arm_w"), **_mw(ctx))
 
 
 def _shape_rect_bar(v, ctx):
@@ -1202,7 +1211,7 @@ def _shape_rect_bar(v, ctx):
         v, width=p.get("width", ctx["channel_w"]), length=p.get("length"),
         aspect=float(p.get("aspect", 3.0)), margin=ctx["margin"],
         n_terminals=int(round(ctx.get("n_terminals", 2) or 2)),
-        tap_w=ctx.get("W"), tap_gap=ctx.get("gap"))
+        tap_w=ctx.get("W"), tap_gap=ctx.get("gap"), **_mw(ctx))
 
 
 def _shape_cross(v, ctx):
@@ -1210,7 +1219,7 @@ def _shape_cross(v, ctx):
     from . import hallbar
     return hallbar.fit_cross_in_triangle(
         v, arm_len=p.get("arm_len", p.get("length")),
-        arm_w=p.get("arm_w", ctx["channel_w"]), margin=ctx["margin"])
+        arm_w=p.get("arm_w", ctx["channel_w"]), margin=ctx["margin"], **_mw(ctx))
 
 
 def _shape_ribbon(v, ctx):
@@ -1219,7 +1228,7 @@ def _shape_ribbon(v, ctx):
     return hallbar.fit_ribbon_in_triangle(
         v, width=p.get("width", ctx["channel_w"]), length=p.get("length"),
         neck_w=p.get("neck_w"), neck_len=p.get("neck_len"),
-        aspect=float(p.get("aspect", 3.0)), margin=ctx["margin"])
+        aspect=float(p.get("aspect", 3.0)), margin=ctx["margin"], **_mw(ctx))
 
 
 def _shape_corbino(v, ctx):
@@ -1227,7 +1236,7 @@ def _shape_corbino(v, ctx):
     from . import hallbar
     return hallbar.fit_corbino_in_triangle(
         v, r_out=p.get("r_out"), r_in=p.get("r_in"),
-        slot_deg=float(p.get("slot_deg", 26.0)), margin=ctx["margin"])
+        slot_deg=float(p.get("slot_deg", 26.0)), margin=ctx["margin"], **_mw(ctx))
 
 
 def _aim_corbino(v, ctx, g, pad_centers):
@@ -1296,7 +1305,15 @@ def _gen_etched(v, pads, wire_px, gap_px, overhang_px, wide_mult, obstacles=None
     spec = ETCH_SHAPES.get(shape)
     if spec is None:
         return fail(f"unknown etch shape '{shape}'")
-    ctx = {"W": W, "margin": max(3.0, 1.5 * W), "params": dict(shape_params or {}),
+    # ``margin`` is the clearance the keep shape holds to the flake edge. It defaults to
+    # 1.5x the wire width but is a real process parameter, so shape_params may pin it; done
+    # HERE rather than per-adapter so it applies to every etched shape uniformly.
+    _sp = dict(shape_params or {})
+    _mg = _sp.get("margin")
+    ctx = {"W": W,
+           "margin": (float(_mg) if _mg is not None and float(_mg) > 0
+                      else max(3.0, 1.5 * W)),
+           "params": _sp,
            "channel_w": (float(channel_w) if channel_w and channel_w > 0 else None),
            "gap": (float(gap_px) if gap_px and gap_px > 0 else None),
            "n_terminals": n_terminals, "hall_pairs": hall_pairs, "hall_spacing": hall_spacing}
