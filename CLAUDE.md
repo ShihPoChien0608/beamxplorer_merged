@@ -122,8 +122,9 @@ no error. Pass `PYTHONPATH=<worktree>` for any script outside the tree, and prin
 `beamxplorer.__file__` before believing a measurement.
 
 ```bash
-# tests (416 as of 2026-07-21, after adding the optics module + OPTICS tab;
-#        416 passed / 2 xfailed / 2 xpassed, ~6-9 min. NB the full suite runs
+# tests (378 as of 2026-07-21, after moving the optics/beam-expander work to the
+#        sibling "OAM phase" repo where it belongs and retiring the two AutoDraw
+#        xfails; 378 passed / 2 xfailed, ~6-9 min. NB the full suite runs
 #        subprocess import checks — do NOT run compileall or anything else that
 #        writes __pycache__ CONCURRENTLY with it: a half-written .pyc makes
 #        test_standalone's subprocess import fail, which looks exactly like a
@@ -196,21 +197,16 @@ globals).
 
 - `beamxplorer/client.py`, `transport.py`, `types.py`, `errors.py` — API client, **dependency-free**.
   Keep it that way; `import beamxplorer` must not pull numpy/cv2/torch.
-- `beamxplorer/gui/` — the Tk cockpit. Five tabs: **CONTROL** (`tabs/control.py`, camera-centric
+- `beamxplorer/gui/` — the Tk cockpit. Four tabs: **CONTROL** (`tabs/control.py`, camera-centric
   — merged from the old Dashboard/Motion/Camera on 2026-07-17, composing the `Panel` builders in
   `tabs/camera.py`, `motion.py`, `telemetry.py`), QUEUE, AUTODRAW (`tabs/autodraw_tab.py`, the
-  workbench), OPTICS (`tabs/optics_tab.py`, the beam-expander designer — added 2026-07-21, no
-  bridge traffic, pure client-side calculation), CONSOLE.
-- `beamxplorer/optics.py` — beam-expander / collimation math (thin-lens + exact Gaussian q-chain).
-  **Pure `math`, no numpy/tkinter** — `tests/test_optics.py` AST-checks that, so a lazy import
-  breaks a test, not a user. The core physics: output stays collimated only on the afocal locus
-  `d = f1 + f2`; resizing therefore takes TWO coupled knobs (tune f1, re-track d). Detune SIGN is
-  subtle — lengthening past afocal CONVERGES the output in both Keplerian and Galilean layouts,
-  because the Keplerian marginal ray has crossed the axis and its slope alone reads backwards.
-  That was a real bug in the first draft; `test_lengthening_past_afocal_converges_both_layouts`
-  pins it. The OPTICS tab recomputes readouts AND both canvases from one coalesced `after_idle`
-  pass, drawing from inputs frozen at recompute time — so preview and projection cannot disagree
-  with the numbers, and a `<Configure>` redraw mid-edit cannot trace a half-typed beam.
+  workbench), CONSOLE.
+- **Beam-expander / collimation optics lives in the sibling "OAM phase" repo, not here.** A
+  `beamxplorer/optics.py` + OPTICS tab were built here on 2026-07-21 and **removed the same day**:
+  the bench/SLM optics work belongs with `slm_toolbox`, where it now is as
+  `slm_toolbox/expander.py` plus a Beam Expander popup in `phase_gui.py`. Don't re-add it here —
+  and if you need the physics (afocal locus `d = f1 + f2`, the Keplerian detune-sign trap), read
+  it there rather than re-deriving it.
 - `beamxplorer/electrodes/` — the engine (see below).
 - `beamxplorer/electrodes/imsource.py` — the region readers (`open_source`, `ArraySource`,
   `BmpMemmapSource`). They **live in the engine**, because the engine reads images too (`scan`,

@@ -33,7 +33,7 @@ import pytest
 # (90% of 1920x1080); and the minsize floor.
 _SIZES = [(1920, 1080), (1728, 972), (980, 680)]
 
-_TAB_NAMES = ["CONTROL", "QUEUE", "AUTODRAW", "OPTICS", "CONSOLE"]
+_TAB_NAMES = ["CONTROL", "QUEUE", "AUTODRAW", "CONSOLE"]
 
 # The debt register: (tab, size) combinations that are known NOT to fit, each
 # with its owner and measured shortfall. Deliberately per-SIZE — QUEUE is fine
