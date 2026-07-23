@@ -32,38 +32,64 @@ REM     `run.bat gui --host H --port P`, or `run.bat gui --sim` for offline. ---
 set "GUI_HOST=127.0.0.1"
 set "GUI_PORT=5760"
 
-REM --- Pick a Python launcher for first-time bootstrap. ---
-set "PYEXE=python"
-where py >nul 2>&1 && set "PYEXE=py"
+REM --- Find an interpreter. A VENV CAN BE PRESENT BUT DEAD, so probe it by
+REM     RUNNING it, never by testing that the file exists: a venv is not
+REM     relocatable, and .venv\pyvenv.cfg hard-codes the base interpreter and
+REM     the creation path. On a machine that lacks that base Python (a different
+REM     Windows profile, or Python moved/uninstalled) every call to
+REM     .venv\Scripts\python.exe dies with "did not find executable at ..."
+REM     BEFORE running any code, so it looks nothing like a Python error. ---
+set "PY="
+if exist ".venv\Scripts\python.exe" (
+    ".venv\Scripts\python.exe" -c "import sys" >nul 2>&1
+    if not errorlevel 1 set "PY=.venv\Scripts\python.exe"
+)
+if defined PY goto :have_py
 
-REM --- First-time setup: create the venv and install the package + deps. ---
+REM --- No usable venv. Find a bootstrap interpreter that satisfies
+REM     pyproject's requires-python. Checking the VERSION matters: an Anaconda
+REM     3.8 on PATH will happily make a venv that pip then refuses to install
+REM     into, which fails later and much less clearly. The project's own conda
+REM     env is preferred over whatever "python" happens to resolve to. ---
+set "BOOT="
+call :pick_boot "%USERPROFILE%\anaconda3\envs\bx\python.exe"
+if not defined BOOT call :pick_boot "py"
+if not defined BOOT call :pick_boot "python"
+if not defined BOOT (
+    echo [run] No Python 3.9 or newer was found.
+    echo        Install Python 3.12 from https://www.python.org/downloads/
+    echo        and tick "Add python.exe to PATH" during installation.
+    pause
+    exit /b 1
+)
+
 if not exist ".venv\Scripts\python.exe" (
-    %PYEXE% --version >nul 2>&1
-    if errorlevel 1 (
-        echo [run] Python was not found on PATH.
-        echo        Install Python 3.11 or 3.12 from https://www.python.org/downloads/
-        echo        and tick "Add python.exe to PATH" during installation.
-        pause
-        exit /b 1
-    )
     echo [run] First-time setup: creating virtual environment ...
-    %PYEXE% -m venv .venv
+    "!BOOT!" -m venv .venv
     if errorlevel 1 goto :fail
     echo [run] Installing beamxplorer + AutoDraw dependencies - one-time, may take a few minutes ...
     ".venv\Scripts\python.exe" -m pip install --upgrade pip
     ".venv\Scripts\python.exe" -m pip install -e ".[autodraw]"
     if errorlevel 1 goto :fail
+    set "PY=.venv\Scripts\python.exe"
+) else (
+    REM .venv is present but cannot run. DO NOT DELETE IT: on a shared or synced
+    REM folder it is very likely another machine's working environment, it is
+    REM hundreds of MB, and it is not in git. Just use the interpreter we found.
+    echo [run] NOTE: .venv exists but its base interpreter is gone, so it cannot run.
+    echo        Falling back to: !BOOT!
+    echo        .venv is left untouched on purpose - do not delete it.
+    set "PY=!BOOT!"
 )
 
+:have_py
 REM --- Self-heal if a dependency is missing. ---
-".venv\Scripts\python.exe" -c "import numpy, scipy, skimage, PIL, matplotlib" >nul 2>&1
+"%PY%" -c "import numpy, scipy, skimage, PIL, matplotlib" >nul 2>&1
 if errorlevel 1 (
     echo [run] Installing missing dependencies ...
-    ".venv\Scripts\python.exe" -m pip install -e ".[autodraw]"
+    "%PY%" -m pip install -e ".[autodraw]"
     if errorlevel 1 goto :fail
 )
-
-set "PY=.venv\Scripts\python.exe"
 
 REM --- Split off the sub-command, keep the rest of the args in REST. ---
 REM    (label kept at top level - a label inside if(...) parens is mis-parsed by cmd.)
@@ -235,7 +261,21 @@ exit /b 0
 echo.
 echo [run] Setup FAILED - see the messages above.
 echo        Tip: if a package has no wheel for your Python version,
-echo        install Python 3.12, delete the .venv folder, and retry.
+echo        install Python 3.12 and retry. Do NOT delete .venv to "fix" this:
+echo        on a shared or synced folder it is another machine's working
+echo        environment and is not in git. This script no longer needs it.
 pause
 endlocal
 exit /b 1
+
+REM ================= helpers =================
+REM :pick_boot <candidate> -- set BOOT to the candidate if it runs AND meets
+REM pyproject's requires-python (3.9). The version test uses max() on purpose:
+REM a literal comparison operator inside the -c string would be read by cmd as
+REM a REDIRECT and silently write a file instead of comparing anything.
+:pick_boot
+set "CAND=%~1"
+"%CAND%" -c "import sys; sys.exit(0 if max(sys.version_info[:2], (3, 9)) == sys.version_info[:2] else 1)" >nul 2>&1
+if errorlevel 1 goto :eof
+set "BOOT=%CAND%"
+goto :eof
