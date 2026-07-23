@@ -352,6 +352,106 @@ class LabeledField(ttk.Frame):
         self.var.set(value)
 
 
+# ============================================================== Tooltip
+
+class Tooltip:
+    """A hover-description popup, like the OS tooltip: after a short delay over the
+    target, a small card appears just below it with a one- or two-line description,
+    and hides on leave or click. ``text`` may be a string or a zero-argument callable
+    -- use the callable for a value that changes, e.g. the current combobox selection.
+
+    Binds ONLY to the target widget and its descendants (so hovering the label, entry
+    or unit of a :class:`LabeledField` all count as hovering the field). It never uses
+    ``bind_all`` -- in this cockpit a global bind would let a hover over one tab pop a
+    tip sourced from another -- and every bind is additive (``add="+"``), so it does
+    not disturb the wheel / combobox binds already on those widgets.
+    """
+
+    _DELAY_MS = 450
+    _WRAP_PX = 300
+
+    def __init__(self, widget, text, *, delay: Optional[int] = None):
+        self.widget = widget
+        self._text = text
+        self._delay = self._DELAY_MS if delay is None else delay
+        self._after = None
+        self._tip = None
+        for w in self._targets(widget):
+            w.bind("<Enter>", self._schedule, add="+")
+            w.bind("<Leave>", self._hide, add="+")
+            w.bind("<ButtonPress>", self._hide, add="+")
+        widget.bind("<Destroy>", self._hide, add="+")
+
+    @staticmethod
+    def _targets(widget):
+        """The widget plus every descendant -- entering a child fires Leave on the
+        parent, so a field's label/entry/unit must each keep the tip alive."""
+        out = [widget]
+        try:
+            for child in widget.winfo_children():
+                out.extend(Tooltip._targets(child))
+        except Exception:
+            pass
+        return out
+
+    def set_text(self, text) -> None:
+        """Replace the description (string or callable). Used to make a combobox tip
+        track its current selection."""
+        self._text = text
+
+    def _resolve(self) -> str:
+        t = self._text
+        try:
+            return str(t() if callable(t) else t)
+        except Exception:
+            return ""
+
+    def _schedule(self, _e=None):
+        self._cancel()
+        try:
+            self._after = self.widget.after(self._delay, self._show)
+        except Exception:
+            self._after = None
+
+    def _cancel(self):
+        if self._after is not None:
+            try:
+                self.widget.after_cancel(self._after)
+            except Exception:
+                pass
+            self._after = None
+
+    def _show(self):
+        self._after = None
+        if self._tip is not None:
+            return
+        text = self._resolve()
+        if not text.strip():
+            return
+        try:
+            x = self.widget.winfo_rootx()
+            y = self.widget.winfo_rooty() + self.widget.winfo_height() + 4
+            tip = tk.Toplevel(self.widget)
+            tip.wm_overrideredirect(True)
+            tip.wm_geometry("+%d+%d" % (x, y))
+            tk.Label(tip, text=text, justify="left", background=T.BG,
+                     foreground=T.INK, relief="solid", borderwidth=1,
+                     wraplength=self._WRAP_PX, font=T.font("body", T.FS_SM),
+                     padx=8, pady=5).pack()
+            self._tip = tip
+        except Exception:
+            self._tip = None
+
+    def _hide(self, _e=None):
+        self._cancel()
+        if self._tip is not None:
+            try:
+                self._tip.destroy()
+            except Exception:
+                pass
+            self._tip = None
+
+
 # ============================================================== BrandSlider
 
 class BrandSlider(ttk.Frame):

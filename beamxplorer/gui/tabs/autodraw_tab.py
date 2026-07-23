@@ -212,8 +212,10 @@ _LEGACY_PATTERNS = [("3-term T (classic)", "3term")]
 
 # Etched shapes whose fitter takes the Channel-width field as its default
 # width / arm width (the generator's ctx["channel_w"]). The Hall bar sizes
-# itself from its aspect instead, and the Corbino from its radii.
-_CHANW_SHAPES = ("rect_bar", "cross", "ribbon")
+# itself from its aspect instead, and the Corbino from its radii. The rectangle
+# bar has its OWN "Shape width" field (below), so it is not here -- one width
+# control per shape, not two.
+_CHANW_SHAPES = ("cross", "ribbon")
 
 # shape_params key -> (field attr, patterns that use it, value is a LENGTH).
 # Lengths are entered in µm and converted to px; ratios and angles are not.
@@ -221,6 +223,7 @@ _CHANW_SHAPES = ("rect_bar", "cross", "ribbon")
 # ``arm_len``, falling back to ``length``.
 _SHAPE_PARAMS = [
     ("length", "_shape_len", ("rect_bar", "cross", "ribbon"), True),
+    ("width", "_shape_width", ("rect_bar",), True),
     ("aspect", "_shape_aspect", ("hallbar", "rect_bar", "ribbon"), False),
     ("neck_w", "_neck_w", ("ribbon",), True),
     ("neck_len", "_neck_len", ("ribbon",), True),
@@ -305,6 +308,14 @@ class AutoDrawTab(Tab):
         self._tdrag = None          # active target-corner drag: a vertex index
         self._draw = False          # "Draw triangle" mode: clicks place corners
         self._draw_pts = []         # corners placed so far (0-2)
+        # "Measure scale" mode: drag a line over a feature of known length, type
+        # that length in um, and the µm/px scale follows. A third click-redefining
+        # mode alongside edit/draw, and mutually exclusive with them for the same
+        # reason -- a click cannot mean two things.
+        self._measure = False
+        self._measure_line = None   # [[ax, ay], [bx, by]] in image px, or None
+        self._mdrag = None          # endpoint being dragged (0 or 1), or None
+        self._measure_len_px = 0.0  # cached length of the current line
         self._route_meta = {}       # params/pattern/force/drawn of the in-flight route
         self._touchpad = False      # laptop touchpad navigation mode
         self._img_path = None       # source image path (saved into a project)
@@ -370,6 +381,7 @@ class AutoDrawTab(Tab):
         self._build_layers(rbody)
         self._build_runstrip(rbody)
         self._build_find(rbody)     # collapsed: whole-frame target scan
+        self._build_calib(rbody)    # collapsed: measure a line -> set µm/px
         self._build_scan(rbody)     # collapsed, last: setup, not the main path
         self._side_wheel()          # the column is built; give it a mouse wheel
         self._update_gate()         # panel starts at step 1, not falsely live
@@ -561,13 +573,13 @@ class AutoDrawTab(Tab):
         return [
             ("g", "G", "generate the picked target"),
             ("f", "F", "fit the view"),
-            ("Escape", "Esc", "cancel drawing"),
+            ("Escape", "Esc", "cancel drawing / measuring"),
         ]
 
     def _key_action(self, key):
         return {"g": self._reroute,
                 "f": self._fit_and_repaint,
-                "Escape": self._cancel_draw}.get(key)
+                "Escape": self._cancel_modes}.get(key)
 
     def _fire_key(self, key):
         fn = self._key_action(key)
@@ -662,6 +674,38 @@ class AutoDrawTab(Tab):
             wraplength=240, justify="left")
         self._find_note.pack(anchor="w", pady=(T.PAD_S, 0))
         self._findall_btn.state(["disabled"])
+
+    def _build_calib(self, parent):
+        """Set the µm/px scale by measuring a feature of known length on the view.
+
+        Drag a line across something whose real size is known (a stage-micrometer
+        tick, a pre-patterned mark, a scale bar), type that length in µm, and the
+        Scale field in the toolbar follows. The result is exactly what everything
+        downstream reads through `_ppu()`, so it feeds routing, Find, GDS export
+        and the project file with no separate plumbing."""
+        sec = self._collapsible(
+            parent, "Measure Scale",
+            "Drag a line over a known length; type it in um; set µm/px",
+            expanded=False)
+        sec.pack(fill="x", pady=(T.PAD_L, 0))
+        self._calib_scale_sec = sec
+        self._measure_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(sec.body, text="Measure on view (drag a line)",
+                        variable=self._measure_var, style="TCheckbutton",
+                        command=self._toggle_measure).pack(anchor="w")
+        self._measure_px_lbl = ttk.Label(sec.body, text="Line: — px",
+                                          style="Secondary.TLabel")
+        self._measure_px_lbl.pack(anchor="w", pady=(T.PAD_S, 0))
+        self._measure_um = W.LabeledField(sec.body, "Known length", unit="µm",
+                                          width=8, initial="")
+        self._measure_um.pack(fill="x")
+        ttk.Button(sec.body, text="Set scale from line", style="Accent.TButton",
+                   command=self._apply_measure_scale).pack(anchor="w",
+                                                           pady=(T.PAD_S, 0))
+        ttk.Label(sec.body, text="Zoom in first for a tighter measurement. Both "
+                  "endpoints stay draggable; Esc leaves the mode.",
+                  style="Muted.TLabel", wraplength=240,
+                  justify="left").pack(anchor="w", pady=(T.PAD_S, 0))
 
     def _do_find(self):
         """Scan the loaded frame for candidate targets. Off the Tk thread: a big
@@ -1049,6 +1093,94 @@ class AutoDrawTab(Tab):
         self._grab_btn.state(["!disabled"])
         self._open_btn.state(["!disabled"])
 
+    # Hover descriptions. Kept next to the fields they explain so a new field
+    # without a tip is easy to spot. GUI text only (never printed), so the µm /
+    # >= / -> here are safe against the cp936 console.
+    _METHOD_DESC = {
+        "v2": "Robust classical detector (default): a de-noising ensemble with "
+              "watershed splitting and a RANSAC 3-line triangle fit. Best all-round "
+              "choice.",
+        "v1": "Simple classical detector: faster, less robust. Try it when v2 "
+              "over-splits an already-clean flake.",
+        "smart": "Multi-seed flood segmenter. Makes NO triangle assumption, so use it "
+                 "for irregular, broken or polycrystalline targets.",
+        "opencv": "cv2.grabCut click-to-mask segmenter. Needs the opencv-python extra; "
+                  "falls back to v2 when it is absent.",
+    }
+    _PATTERN_DESC = {                       # keyed by engine code (see _pattern_code)
+        "fet2": "2-terminal FET: a parallel pair of contacts that overrun the flake. "
+                "The default.",
+        "fetn": "N parallel contacts along one edge (set 'N electrodes'). A TLM ladder "
+                "/ multi-probe FET.",
+        "fet3": "3-terminal FET: two parallel contacts plus one perpendicular.",
+        "hall": "Hall bar, metal only (no etch): one longitudinal pair plus transverse "
+                "voltage pairs.",
+        "hallbar": "Etched Hall bar: a channel (L/W >= 3) cut from the flake, with "
+                   "current contacts and 'Hall pairs' transverse voltage probes.",
+        "rect_bar": "Etched rectangle bar: a uniform-width channel, current contacts at "
+                    "the ends, plus N-2 voltage taps along one edge (set 'N electrodes').",
+        "cross": "Etched van der Pauw / Greek cross: four arm-tip contacts for sheet "
+                 "resistance and Hall.",
+        "ribbon": "Etched nanoribbon: a rectangle bar pinched to a narrow neck (a "
+                  "constriction / point contact).",
+        "corbino": "Etched Corbino disc: an annular channel with radial current, slotted "
+                   "so the inner lead can escape (single metal layer).",
+        "3term": "3-terminal T (classic): the original 2-parallel + 1-perpendicular router "
+                 "(pipeline.autodraw_electrodes). It picks its own triangle from the click. "
+                 "Use '3-term FET' for the rich generator's version.",
+    }
+    _PARAM_DESC = {                         # keyed by field attribute name
+        "_wire": "Width of each electrode wire / contact, in µm.",
+        "_gap": "Minimum gap between adjacent leads, in µm. On a rectangle bar it also "
+                "sets the voltage-tap spacing (centre pitch = wire + gap).",
+        "_overhang": "How far each lead overshoots onto its contact pad, in µm.",
+        "_widen": "Factor by which a lead widens toward its pad (x the wire width) to "
+                  "lower contact resistance.",
+        "_nterm": "Number of contacts for the N-terminal patterns: the parallel FET, and "
+                  "the rectangle bar (2 current ends + N-2 edge taps).",
+        "_hallpairs": "Number of transverse voltage-probe pairs on the etched Hall bar "
+                      "(gives 2 + 2N terminals).",
+        "_chanw": "Etched channel / arm width for the cross and ribbon, in µm. Blank = "
+                  "auto-fit the largest that fits.",
+        "_hallspace": "Centre-to-centre spacing of the Hall bar's transverse pairs, in "
+                      "µm. Blank = fill the central 60% of the bar.",
+        "_rot": "Rotate the whole electrode pattern, in degrees.",
+        "_padthresh": "Brightness threshold (0-1) for detecting contact pads near the "
+                      "flake.",
+        "_timeout": "Per-flake routing time budget, in seconds, before the router gives "
+                    "up on that flake.",
+        "_etch": "If stray material would short two leads, emit an etch mask to cut it "
+                 "rather than rejecting the route (1 = on).",
+        "_avoid": "Route leads around detected particles / debris on the substrate "
+                  "(1 = on).",
+        "_shape_len": "Length of the etched shape (bar, cross arm, ribbon), in µm. "
+                      "Blank = auto-fit the largest that fits.",
+        "_shape_width": "Width of the etched rectangle bar's channel, in µm. Blank = "
+                        "auto-fit.",
+        "_shape_aspect": "Length-to-width ratio used when the etched shape is auto-sized "
+                         "(>= 3 recommended).",
+        "_neck_w": "Width of the nanoribbon's central constriction, in µm.",
+        "_neck_len": "Length of the nanoribbon's constriction, in µm.",
+        "_r_out": "Outer radius of the Corbino disc's annular channel, in µm.",
+        "_r_in": "Inner radius of the Corbino disc's annular channel, in µm.",
+        "_slot_deg": "Angular width of the Corbino's escape slot, in degrees (the inner "
+                     "lead leaves through it).",
+        "_vpads": "If NO contact pads are found, synthesize virtual pads so the device "
+                  "can still route. Off by default.",
+        "_vpads_force": "Always use synthesized virtual pads, ignoring any detected ones. "
+                        "Off by default.",
+        "_vpad_size": "Size of a synthesized virtual pad, in µm. Blank = scale it with "
+                      "the flake.",
+        "_vpad_dist": "Distance from the flake to place synthesized virtual pads, in µm. "
+                      "Blank = scale it with the flake.",
+        "_etch_around": "Etch away everything except the target flake and its device, "
+                        "leaving it isolated (1 = on).",
+        "_etch_margin": "Margin kept around the device when etching around the target, "
+                        "in µm.",
+        "_etch_keep_metal": "When etching around, keep the electrode metal as holes in "
+                            "the etch mask (1 = on).",
+    }
+
     def _build_params(self, parent):
         sec = W.Section(parent, "Pattern & Routing",
                         "Pick a device pattern, then click a flake")
@@ -1066,6 +1198,7 @@ class AutoDrawTab(Tab):
                              values=[lbl for lbl, _ in self._patterns])
         combo.grid(row=0, column=1, sticky="w")
         combo.bind("<<ComboboxSelected>>", self._on_pattern_change)
+        self._pattern_combo = combo
 
         # Every parameter field (created unpacked); visibility is per-pattern.
         RICH, ALL = self._rich, self._all
@@ -1086,6 +1219,7 @@ class AutoDrawTab(Tab):
         # auto-fit the largest that fits, which is its documented contract and
         # the right default — so these start empty and stay empty unless asked.
         self._shape_len = W.LabeledField(body, "Shape length", unit="µm", width=8, initial="")
+        self._shape_width = W.LabeledField(body, "Shape width", unit="µm", width=8, initial="")
         self._shape_aspect = W.LabeledField(body, "Shape aspect", unit="L/W", width=8, initial="")
         self._neck_w = W.LabeledField(body, "Neck width", unit="µm", width=8, initial="")
         self._neck_len = W.LabeledField(body, "Neck length", unit="µm", width=8, initial="")
@@ -1109,7 +1243,7 @@ class AutoDrawTab(Tab):
         self._param_rows = [
             (self._wire, ALL), (self._gap, ALL),
             (self._overhang, RICH), (self._widen, RICH),
-            (self._nterm, ("fetn",)),
+            (self._nterm, ("fetn", "rect_bar")),
             (self._hallpairs, ("hallbar",)),
         ]
         # Set-and-forget params live behind the Settings button instead of
@@ -1123,6 +1257,7 @@ class AutoDrawTab(Tab):
             # shapes that have one (the generator's ctx["channel_w"])
             (self._chanw, ("fet2", "fetn") + _CHANW_SHAPES, "Channel width", "µm"),
             (self._shape_len, ("rect_bar", "cross", "ribbon"), "Shape length", "µm"),
+            (self._shape_width, ("rect_bar",), "Shape width", "µm"),
             (self._shape_aspect, ("hallbar", "rect_bar", "ribbon"), "Shape aspect", "L/W"),
             (self._neck_w, ("ribbon",), "Neck width", "µm"),
             (self._neck_len, ("ribbon",), "Neck length", "µm"),
@@ -1156,9 +1291,10 @@ class AutoDrawTab(Tab):
         # mask segmenter (needs the [dl] extra's opencv-python, else it falls
         # back to v2).
         self._method = tk.StringVar(value="v2")
-        ttk.Combobox(self._method_row, textvariable=self._method, width=8,
-                     state="readonly", values=("v2", "v1", "smart", "opencv")
-                     ).grid(row=0, column=1, sticky="w")
+        self._method_combo = ttk.Combobox(
+            self._method_row, textvariable=self._method, width=8,
+            state="readonly", values=("v2", "v1", "smart", "opencv"))
+        self._method_combo.grid(row=0, column=1, sticky="w")
         ttk.Button(self._method_row, text="Settings…", style="Ghost.TButton",
                    command=self._settings_dialog
                    ).grid(row=0, column=2, sticky="w", padx=(T.PAD, 0))
@@ -1218,14 +1354,43 @@ class AutoDrawTab(Tab):
         ttk.Button(brow4, text="Open project…", style="Ghost.TButton",
                    command=self._load_project).pack(side="left", padx=(T.PAD, 0))
 
+        self._attach_tooltips()
         self._apply_pattern_visibility()
+
+    def _attach_tooltips(self):
+        """Hover descriptions for the pattern, the method and every parameter.
+
+        ``self._field_desc`` maps each LabeledField OBJECT to its text, so the
+        Settings dialog -- which builds its own rows around the same fields -- can
+        look a tip up by field without re-deriving the attribute name. The pattern
+        tip is a callable so one bind tracks whatever is currently selected; the
+        method tip lists all four so they can be compared without selecting each."""
+        self._field_desc = {getattr(self, attr): desc
+                            for attr, desc in self._PARAM_DESC.items()
+                            if hasattr(self, attr)}
+        # Pattern: current selection, resolved live on each hover.
+        W.Tooltip(self._pattern_combo,
+                  lambda: self._PATTERN_DESC.get(self._pattern_code(), ""))
+        # Method: all four, so the choice can be made from the tip itself.
+        W.Tooltip(self._method_combo,
+                  "\n".join(f"{k} — {v}" for k, v in self._METHOD_DESC.items()))
+        # The always-on-panel parameter fields (the rest live in Settings, tipped
+        # there in _settings_dialog).
+        for field, _pats in self._param_rows:
+            desc = self._field_desc.get(field)
+            if desc:
+                W.Tooltip(field, desc)
 
     def _update_gate(self):
         """Reflect the workbench sequence on the panel: frame -> click a flake
         -> Generate. ONE place answers "what do I do now", so the note and the
         button states can never disagree with each other."""
         picked = self._last_click is not None or self._pending is not None
-        if self._draw:
+        if self._measure:
+            note = ("Measuring scale: drag a line across a feature of known "
+                    "length, type it in µm, Set scale. Esc leaves the mode.")
+            colour = T.AMBER
+        elif self._draw:
             note = (f"Drawing a triangle: click corner {len(self._draw_pts) + 1}"
                     " of 3. Esc cancels.")
             colour = T.AMBER
@@ -1859,6 +2024,8 @@ class AutoDrawTab(Tab):
             self._draw_edit_handles()
         if self._draw:                      # the mode banner + placed corners
             self._draw_overlay()
+        if self._measure:                   # the scale line + its endpoint handles
+            self._draw_measure()
 
     def _set_status(self, text: str, color=T.MUTED):
         self._status_chip.set(text=text, color=color)
@@ -1869,6 +2036,16 @@ class AutoDrawTab(Tab):
         if self._img is None:
             return
         self.canvas.focus_set()
+        if self._measure:           # measure mode: grab an endpoint, else new line
+            ix, iy = self._canvas_to_img(event.x, event.y)
+            hit = self._measure_handle_at(ix, iy)
+            if hit is None:
+                self._measure_line = [[ix, iy], [ix, iy]]
+                hit = 1             # drag the far end out from the press point
+            self._mdrag = hit
+            self._update_measure_readout()
+            self._repaint()
+            return
         if self._edit:              # edit mode: try to grab a route vertex first
             hit = self._edit_hit(*self._canvas_to_img(event.x, event.y))
             if hit is not None:
@@ -1890,6 +2067,12 @@ class AutoDrawTab(Tab):
                      "moved": True, "mid": True}
 
     def _on_motion(self, event):
+        if self._mdrag is not None:         # dragging a measure-line endpoint
+            ix, iy = self._canvas_to_img(event.x, event.y)
+            self._measure_line[self._mdrag] = [ix, iy]
+            self._update_measure_readout()
+            self._repaint()
+            return
         if self._tdrag is not None:         # dragging a target corner
             self._target_move(self._tdrag, *self._canvas_to_img(event.x, event.y))
             return
@@ -1911,6 +2094,11 @@ class AutoDrawTab(Tab):
         self._repaint()
 
     def _on_release(self, event):
+        if self._mdrag is not None:         # finished dragging a measure endpoint
+            self._mdrag = None
+            self._update_measure_readout()
+            self._repaint()
+            return
         if self._tdrag is not None:         # finished dragging a target corner
             self._tdrag = None
             self._update_gate()
@@ -2112,6 +2300,7 @@ class AutoDrawTab(Tab):
     # degenerate shape. Absent on load therefore means "clear the field", not
     # "leave whatever the last pattern put there".
     _PREF_FIELDS_OPT = [("shape_len_um", "_shape_len"),
+                        ("shape_width_um", "_shape_width"),
                         ("shape_aspect", "_shape_aspect"),
                         ("neck_w_um", "_neck_w"), ("neck_len_um", "_neck_len"),
                         ("r_out_um", "_r_out"), ("r_in_um", "_r_in"),
@@ -2284,13 +2473,17 @@ class AutoDrawTab(Tab):
                 ttk.Checkbutton(row, variable=field.var, onvalue="1",
                                 offvalue="0", style="TCheckbutton"
                                 ).grid(row=0, column=1, sticky="w")
-                continue
-            ttk.Entry(row, textvariable=field.var, width=8,
-                      style="Mono.TEntry", font=T.font("mono", T.FS_MD)
-                      ).grid(row=0, column=1, sticky="w", padx=(0, T.PAD_S))
-            if unit:
-                ttk.Label(row, text=unit, style="Muted.TLabel"
-                          ).grid(row=0, column=2, sticky="w")
+            else:
+                ttk.Entry(row, textvariable=field.var, width=8,
+                          style="Mono.TEntry", font=T.font("mono", T.FS_MD)
+                          ).grid(row=0, column=1, sticky="w", padx=(0, T.PAD_S))
+                if unit:
+                    ttk.Label(row, text=unit, style="Muted.TLabel"
+                              ).grid(row=0, column=2, sticky="w")
+            # Same hover description as the panel field, now that the row is built.
+            desc = self._field_desc.get(field)
+            if desc:
+                W.Tooltip(row, desc)
         brow = ttk.Frame(dlg, style="Card.TFrame")
         brow.pack(anchor="e", padx=T.PAD_L, pady=T.PAD_L)
         ttk.Button(brow, text="Reset to saved", style="Ghost.TButton",
@@ -2892,6 +3085,10 @@ class AutoDrawTab(Tab):
             self._draw_var.set(False)
             self._draw = False
             self._draw_pts = []
+        if self._edit and self._measure:
+            self._measure_var.set(False)
+            self._measure = False
+            self._mdrag = None
         self._repaint()
         self._update_gate()
         self._set_status(
@@ -2913,14 +3110,107 @@ class AutoDrawTab(Tab):
             self._edit_var.set(False)
             self._edit = False
             self._edrag = None
+        if self._draw and self._measure:
+            self._measure_var.set(False)
+            self._measure = False
+            self._mdrag = None
         self._repaint()
         self._update_gate()
         self._set_status(
             "Draw: click corner 1 of 3 (Esc cancels)" if self._draw
             else "Draw off", T.AMBER if self._draw else T.MUTED)
 
+    # ------------------------------------------------- scale-measurement mode
+    #
+    # A draggable line whose pixel length, paired with a typed real length in um,
+    # yields the µm/px scale. No modal dialog for the number (a real modal blocks
+    # a withdrawn test root forever -- see the headless-Tk note in CLAUDE.md); the
+    # length is an ordinary field in the section, read on the button press.
+
+    _MEASURE_HI = "#FFD400"     # the line + its handles; not a layer colour
+
+    def _toggle_measure(self):
+        self._measure = bool(self._measure_var.get())
+        self._mdrag = None
+        if self._measure and self._edit:    # a click cannot mean two things
+            self._edit_var.set(False)
+            self._edit = False
+            self._edrag = None
+        if self._measure and self._draw:
+            self._draw_var.set(False)
+            self._draw = False
+            self._draw_pts = []
+        self._repaint()
+        self._update_gate()
+        self._set_status(
+            "Measure: drag a line across a feature of known length (Esc cancels)"
+            if self._measure else "Measure off",
+            T.AMBER if self._measure else T.MUTED)
+
+    def _measure_handle_at(self, ix, iy):
+        """The measure line's endpoint under (ix,iy) -> 0 or 1, else None. Same
+        ~12 screen-px grab radius as the target corners, so grabbing an endpoint
+        to refine feels identical to nudging a triangle vertex."""
+        line = self._measure_line
+        if line is None:
+            return None
+        np = self._mods["np"]
+        best, bestd = None, self._pick_r(12.0)
+        for i, (vx, vy) in enumerate(line):
+            d = float(np.hypot(vx - ix, vy - iy))
+            if d <= bestd:
+                bestd = d
+                best = i
+        return best
+
+    def _measure_len(self) -> float:
+        """Length of the current line in image px (0 if there is none)."""
+        line = self._measure_line
+        if line is None:
+            return 0.0
+        np = self._mods["np"]
+        (ax, ay), (bx, by) = line
+        return float(np.hypot(bx - ax, by - ay))
+
+    def _update_measure_readout(self):
+        self._measure_len_px = self._measure_len()
+        um = self._measure_um.get_float(None)
+        txt = f"Line: {self._measure_len_px:.1f} px"
+        if um and um > 0 and self._measure_len_px > 0:
+            txt += f"  ->  {um / self._measure_len_px:.4g} µm/px"
+        self._measure_px_lbl.configure(text=txt)
+
+    def _apply_measure_scale(self):
+        """Turn (line px, typed µm) into the µm/px scale the whole tab reads."""
+        px = self._measure_len()
+        if px <= 0:
+            self._set_status("Drag a line on the view first", T.AMBER)
+            return
+        um = self._measure_um.get_float(None)
+        if um is None or um <= 0:
+            self._set_status("Enter the line's real length in µm", T.AMBER)
+            return
+        upp = um / px
+        self._um_per_px = upp
+        self._upp.set(f"{upp:g}")
+        self._upp_prov.configure(text="measured", foreground=T.GREEN)
+        self._set_status(
+            f"Scale set: {upp:.4g} µm/px ({1.0 / upp:.3g} px/µm) from a "
+            f"{px:.1f} px line", T.GREEN)
+
+    def _cancel_modes(self):
+        """Esc: leave whichever click-redefining mode is active. Draw and measure
+        are mutually exclusive, so at most one branch fires; a no-op otherwise, so
+        the key stays predictable."""
+        if self._draw:
+            self._cancel_draw()
+        elif self._measure:
+            self._measure_var.set(False)
+            self._toggle_measure()
+            self._set_status("Measure cancelled", T.MUTED)
+
     def _cancel_draw(self):
-        """Esc. A no-op outside draw mode, so the key stays predictable."""
+        """A no-op outside draw mode, so the key stays predictable."""
         if not self._draw:
             return
         self._draw_var.set(False)
@@ -2994,6 +3284,39 @@ class AutoDrawTab(Tab):
                 pts += list(t(ix, iy))
             self.canvas.create_line(*pts, fill=self._DRAW_HI, width=1,
                                     tags="drawui")
+
+    def _draw_measure(self):
+        """The scale line: a banner, the line, a square handle per endpoint, and
+        the length beside it. Tagged "measui", like "drawui", so the layer
+        accounting (which counts "ov") never sees it."""
+        t = self._img_to_canvas
+        cw, _ch = self._canvas_size()
+        self.canvas.create_rectangle(0, 0, cw, 22, fill=self._MEASURE_HI,
+                                     outline="", tags="measui")
+        self.canvas.create_text(
+            8, 4, anchor="nw", fill="#000000", font=T.font("mono", T.FS_SM),
+            text="MEASURE SCALE — drag the line's ends · type the length · "
+                 "Set scale · Esc", tags="measui")
+        line = self._measure_line
+        if line is None or len(line) != 2:
+            return
+        (ax, ay), (bx, by) = line
+        cax, cay = t(float(ax), float(ay))
+        cbx, cby = t(float(bx), float(by))
+        self.canvas.create_line(cax, cay, cbx, cby, fill=self._MEASURE_HI,
+                                width=2, tags="measui")
+        for (px, py) in ((cax, cay), (cbx, cby)):
+            self.canvas.create_rectangle(px - 4, py - 4, px + 4, py + 4,
+                                         outline="#000000",
+                                         fill=self._MEASURE_HI, width=1,
+                                         tags="measui")
+        px_len = self._measure_len()
+        if px_len > 0:
+            mx, my = (cax + cbx) / 2, (cay + cby) / 2
+            self.canvas.create_text(
+                mx + 8, my - 8, anchor="w", fill=self._MEASURE_HI,
+                font=T.font("mono", T.FS_SM), text=f"{px_len:.1f} px",
+                tags="measui")
 
     # ------------------------------------------------ the target's own corners
     #

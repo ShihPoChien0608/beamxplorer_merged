@@ -63,8 +63,9 @@ BUILTIN = {
 #: "auto", it asks for a degenerate shape). So absence IS the value: a key is
 #: written only once the user sets it, ``effective_params`` simply omits it
 #: otherwise, and clearing a field back to blank drops the key again.
-OPTIONAL = ("shape_len_um", "shape_aspect", "neck_w_um", "neck_len_um",
-            "r_out_um", "r_in_um", "slot_deg", "vpad_size_um", "vpad_dist_um")
+OPTIONAL = ("shape_len_um", "shape_width_um", "shape_aspect", "neck_w_um",
+            "neck_len_um", "r_out_um", "r_in_um", "slot_deg", "vpad_size_um",
+            "vpad_dist_um")
 
 DEFAULT_BUCKET = "_default"
 

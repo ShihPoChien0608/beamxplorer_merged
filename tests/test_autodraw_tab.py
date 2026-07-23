@@ -123,6 +123,12 @@ def tab(cockpit):
     t._draw = False
     t._draw_pts = []
     t._draw_var.set(False)
+    t._measure = False
+    t._measure_line = None
+    t._mdrag = None
+    t._measure_len_px = 0.0
+    t._measure_var.set(False)
+    t._measure_um.set("")
     t._edit = False
     t._edit_var.set(False)
     t._one_step_var.set(False)          # two-step is the default
@@ -137,8 +143,9 @@ def tab(cockpit):
     t._restore_layers([{k: lay[k] for k in ("key", "color", "visible",
                                             "gds_num")}
                        for lay in t._default_layers()])
-    for field in (t._shape_len, t._shape_aspect, t._neck_w, t._neck_len,
-                  t._r_out, t._r_in, t._slot_deg, t._vpad_size, t._vpad_dist):
+    for field in (t._shape_len, t._shape_width, t._shape_aspect, t._neck_w,
+                  t._neck_len, t._r_out, t._r_in, t._slot_deg, t._vpad_size,
+                  t._vpad_dist):
         field.set("")
     for field in (t._vpads, t._vpads_force, t._etch_around, t._etch_keep_metal):
         field.set("0")
@@ -839,6 +846,68 @@ def test_a_shape_only_gets_its_own_params(tab):
     assert tab._read_params()["shape_params"] == {"r_out": 50.0, "slot_deg": 30.0}
     for f in (tab._r_out, tab._slot_deg, tab._shape_len):
         f.set("")
+
+
+def test_rect_bar_exposes_length_width_and_n_terminals(tab):
+    """The rectangle bar takes its own length + width into shape_params, and the
+    N-electrodes count into n_terminals (ppu = 2 px/µm in the fixture)."""
+    _set_pattern(tab, "rect_bar")
+    # N electrodes is a rect_bar field now, packed on the main panel.
+    assert tab._nterm.winfo_manager() != "", "N electrodes must show for rect_bar"
+
+    tab._shape_len.set("50")
+    tab._shape_width.set("15")
+    tab._nterm.set("6")
+    P = tab._read_params()
+    assert P["shape_params"] == {"length": 100.0, "width": 30.0}
+    assert P["n_terminals"] == 6
+
+    # Blank width is omitted, so the generator auto-fits it (never sent as 0).
+    tab._shape_width.set("")
+    assert "width" not in (tab._read_params()["shape_params"] or {})
+    for f in (tab._shape_len, tab._shape_width):
+        f.set("")
+
+
+# ------------------------------------------------------- hover descriptions
+
+def test_every_method_pattern_and_param_has_a_hover_description(tab):
+    """A method, pattern or parameter added without a tooltip is a gap the operator
+    only finds by hovering and getting nothing. This guard caught the legacy '3term'
+    pattern the day it was written -- keep it."""
+    for m in ("v2", "v1", "smart", "opencv"):
+        assert tab._METHOD_DESC.get(m), f"method {m} has no description"
+    for _label, code in tab._patterns:
+        assert tab._PATTERN_DESC.get(code), f"pattern {code} has no description"
+    fields = {f for f, _ in tab._param_rows} | {r[0] for r in tab._settings_rows}
+    for f in fields:
+        assert tab._field_desc.get(f), "a parameter field has no hover description"
+
+
+def test_pattern_tooltip_tracks_the_current_selection(tab):
+    """The pattern tip is dynamic: ONE hover-binding resolves to whatever pattern is
+    selected, so it can never fall out of sync with the dropdown."""
+    from beamxplorer.gui import widgets as W
+    tip = W.Tooltip(tab._pattern_combo,
+                    lambda: tab._PATTERN_DESC.get(tab._pattern_code(), ""))
+    for label, code in tab._patterns:
+        tab._pattern_label.set(label)
+        assert tip._resolve() == tab._PATTERN_DESC[code]
+
+
+def test_tooltip_popup_builds_and_clears(tab):
+    """The popup appears on demand and tears down cleanly -- no leaked Toplevel, and
+    a blank description shows nothing rather than an empty box."""
+    from beamxplorer.gui import widgets as W
+    tip = W.Tooltip(tab._wire, "hover me")
+    tip._show()
+    assert tip._tip is not None
+    tip._hide()
+    assert tip._tip is None
+
+    blank = W.Tooltip(tab._gap, "")
+    blank._show()
+    assert blank._tip is None, "an empty description must not pop an empty card"
 
 
 def test_virtual_pads_and_etch_around_default_off(tab):
@@ -1729,3 +1798,79 @@ def test_naming_a_class_implies_the_gate(tab, monkeypatch):
     tab._find_cls.set("bilayer")
     tab._do_find()
     assert seen["include_classes"] == ["bilayer"]
+
+
+# ---------------------------------------------------------- scale measurement
+#
+# The draggable measure line turns (pixels on the view, a typed real length in
+# µm) into the µm/px scale. What matters is that it feeds the SAME `_ppu()`
+# everything downstream reads, that its click never routes, and that it refuses
+# incomplete input instead of setting a bogus scale.
+
+def _evt(x, y):
+    return SimpleNamespace(x=float(x), y=float(y))
+
+
+def test_measure_sets_scale_from_line_and_length(tab):
+    """A line of known px length + a typed µm length yields µm/px, and that is
+    exactly what `_ppu()` then reports."""
+    tab._measure = True
+    tab._measure_var.set(True)
+    # A 100-px horizontal line in image space, as a drag would leave it.
+    tab._measure_line = [[10.0, 10.0], [110.0, 10.0]]
+    tab._update_measure_readout()
+    assert tab._measure_len() == pytest.approx(100.0)
+
+    tab._measure_um.set("50")               # 100 px == 50 µm  ->  0.5 µm/px
+    tab._apply_measure_scale()
+    assert tab._upp.get_float(None) == pytest.approx(0.5)
+    assert tab._ppu() == pytest.approx(2.0)
+    assert tab._upp_prov.cget("text") == "measured"
+
+
+def test_measure_mode_never_routes_and_is_exclusive(tab):
+    """The click is redefined in measure mode: press-drag-release draws a line,
+    it does not route a device. And turning measure on clears edit/draw, because
+    a click cannot mean two things."""
+    tab._edit = True
+    tab._edit_var.set(True)
+    tab._draw = True
+    tab._draw_var.set(True)
+    tab._measure_var.set(True)
+    tab._toggle_measure()
+    assert tab._measure is True
+    assert tab._edit is False and tab._draw is False
+
+    tab._devices = []
+    tab._on_press(_evt(120, 80))
+    tab._on_motion(_evt(300, 80))
+    tab._on_release(_evt(300, 80))
+    assert tab._measure_line is not None
+    assert tab._measure_len() > 0
+    assert tab._devices == [], "a measure drag must not route a device"
+
+
+def test_measure_apply_refuses_incomplete_input(tab):
+    """No line, or no µm, refuses rather than setting a bogus scale."""
+    tab._upp.set("0.5")
+    tab._um_per_px = None
+
+    tab._measure_line = None                 # nothing drawn yet
+    tab._measure_um.set("50")
+    tab._apply_measure_scale()
+    assert tab._upp.get_float(None) == pytest.approx(0.5)   # unchanged
+
+    tab._measure_line = [[10.0, 10.0], [110.0, 10.0]]        # line but no length
+    tab._measure_um.set("")
+    tab._apply_measure_scale()
+    assert tab._upp.get_float(None) == pytest.approx(0.5)   # still unchanged
+
+
+def test_measure_endpoints_are_grabbable(tab):
+    """Both ends stay grabbable so a measurement can be refined; a point clear of
+    both grabs neither, so a fresh press there starts a new line."""
+    tab._measure = True
+    tab._measure_line = [[10.0, 10.0], [110.0, 10.0]]
+    assert tab._measure_handle_at(110.0, 11.0) == 1     # near the far end
+    assert tab._measure_handle_at(10.0, 9.0) == 0       # near the near end
+    assert tab._measure_handle_at(60.0, 80.0) is None   # clear of both
