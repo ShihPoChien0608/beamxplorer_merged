@@ -266,6 +266,38 @@ def test_keep_on_material_fraction_helper():
     assert G._keep_on_material_frac(keep, None) == 1.0        # nothing to test
 
 
+# ------------------------------------------------- Force must survive the timeout
+
+def _crowded_fetn_pads(n=6):
+    """Six pads jammed together on one side -- a layout the clean router cannot solve."""
+    return [mkpad(40 + i * 45, -260, 40.0) for i in range(n)]
+
+
+def test_force_still_routes_when_the_search_times_out():
+    """THE Force bug: _route_n returned 'generation timed out' from inside the clearance
+    sweep, BEFORE the `if force:` fallback below it -- so Force did nothing in exactly the
+    crowded layouts it exists for. It needs no budget of its own (it builds each lead
+    directly rather than searching), so it must still run once the deadline has passed."""
+    pads = _crowded_fetn_pads()
+    common = dict(pattern="fetn", n_terminals=6, pads=pads, **KW)
+
+    plain = G.generate_electrode_polys(Src(), TRI, timeout_s=0.001, **common)
+    assert not plain["leads"] and "timed out" in plain["msg"]
+
+    forced = G.generate_electrode_polys(Src(), TRI, timeout_s=0.001, force=True, **common)
+    assert len(forced["leads"]) == 6, forced["msg"]
+
+
+def test_force_still_routes_when_the_search_merely_fails():
+    """The pre-existing path (no timeout, just no clean solution) keeps working."""
+    pads = _crowded_fetn_pads()
+    common = dict(pattern="fetn", n_terminals=6, pads=pads, **KW)
+    plain = G.generate_electrode_polys(Src(), TRI, **common)
+    assert not plain["leads"] and "overlap" in plain["msg"]
+    forced = G.generate_electrode_polys(Src(), TRI, force=True, **common)
+    assert len(forced["leads"]) == 6, forced["msg"]
+
+
 # ----------------------- task C: inscribe inside the flake's convex hull, not a triangle
 
 def test_convex_proxy_simplifies_the_hull_and_stays_convex():

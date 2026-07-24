@@ -551,21 +551,38 @@ def _route_n(specs, wire_w, wide_mult=3.0, max_bend=45, clearance=None, extra=No
         deadline = orig_deadline
         if status == "ok":
             return routes_out, ww, ""
-        if status == "timeout" and last_step:
+        if status == "timeout" and last_step and not force:
+            # NOT when forcing: the fallback below is the whole point of Force, and returning
+            # here skipped it entirely -- so Force did nothing in exactly the crowded layouts
+            # it exists for. It needs no time budget of its own (it builds each lead directly,
+            # it does not search), so running it past the deadline is safe.
             return None, target, "generation timed out"
         # "none", or a non-final pass timing out -> relax the gap and retry
     if force:                                          # user chose to ignore the restriction:
         routes = []                                    # emit routes anyway, but STILL widen them
         fcfg = copy.deepcopy(base); fcfg["wideW"] = target   # to the target width toward the pad
         for i in range(n):                             # (they MAY overlap -- the user decides)
-            if direct:
-                r = _direct_route(specs[i]["anchor"], specs[i]["outDir"], specs[i]["pad"],
-                                  wire_w, target)       # widen wire_w -> target (was flat wire_w)
-            else:
-                r = build_pad_route(specs[i]["anchor"], specs[i]["outDir"], specs[i]["pad"],
-                                    wire_w, max_bend, fcfg)
-            if r.polygon is None:
-                return None, target, f"cannot build a lead to pad {i} even when forced"
+            anchor = specs[i]["anchor"]; odir = specs[i]["outDir"]; pad = specs[i]["pad"]
+            # ESCALATE rather than give up on the first miss: the straight shot, then the
+            # bendable builder at progressively looser bend limits. A lead that cannot be made
+            # straight is usually reachable around a corner, and Force is the operator saying
+            # "give me something to hand-correct" -- an honest refusal is the LAST resort here,
+            # not the first.
+            r = None
+            for make in ([lambda: _direct_route(anchor, odir, pad, wire_w, target)] if direct
+                         else []) + [
+                    (lambda mb=mb: build_pad_route(anchor, odir, pad, wire_w, mb, fcfg))
+                    for mb in (max_bend, 60, 75, 90)]:
+                try:
+                    cand = make()
+                except Exception:
+                    continue
+                if cand is not None and getattr(cand, "polygon", None) is not None:
+                    r = cand
+                    break
+            if r is None:
+                return None, target, (f"cannot build a lead to pad {i + 1} even when forced "
+                                      f"-- no path at any bend angle")
             routes.append(r)
         return routes, target, ""                      # -> _taper_leads ramps to the full width
     return None, target, f"leads would overlap - no room to route {n} without touching"
