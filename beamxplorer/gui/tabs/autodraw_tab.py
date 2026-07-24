@@ -744,7 +744,7 @@ class AutoDrawTab(Tab):
         and the project file with no separate plumbing."""
         sec = self._collapsible(
             parent, "Measure Scale",
-            "Drag a line over a known length; type it in um; set µm/px",
+            "Drag a line to measure in um; or type a known length to set µm/px",
             expanded=False)
         sec.pack(fill="x", pady=(T.PAD_L, 0))
         self._calib_scale_sec = sec
@@ -3445,10 +3445,23 @@ class AutoDrawTab(Tab):
         (ax, ay), (bx, by) = line
         return float(np.hypot(bx - ax, by - ay))
 
+    def _measure_um_len(self):
+        """The current line's length in µm, or None when no scale is set yet. Once a scale
+        exists the line stops being only a calibration aid and becomes a RULER -- drag it
+        across anything to read its real size."""
+        px = self._measure_len()
+        upp = self._upp.get_float(self._um_per_px)
+        if px > 0 and upp and upp > 0:
+            return px * float(upp)
+        return None
+
     def _update_measure_readout(self):
         self._measure_len_px = self._measure_len()
-        um = self._measure_um.get_float(None)
         txt = f"Line: {self._measure_len_px:.1f} px"
+        um_len = self._measure_um_len()
+        if um_len is not None:                  # a scale exists -> read the line in µm
+            txt += f"  =  {um_len:.4g} µm"
+        um = self._measure_um.get_float(None)   # a known length typed -> preview the new scale
         if um and um > 0 and self._measure_len_px > 0:
             txt += f"  ->  {um / self._measure_len_px:.4g} µm/px"
         self._measure_px_lbl.configure(text=txt)
@@ -3586,10 +3599,13 @@ class AutoDrawTab(Tab):
         px_len = self._measure_len()
         if px_len > 0:
             mx, my = (cax + cbx) / 2, (cay + cby) / 2
+            label = f"{px_len:.1f} px"
+            um_len = self._measure_um_len()
+            if um_len is not None:              # scale known -> the line reads in real units
+                label += f" = {um_len:.4g} µm"
             self.canvas.create_text(
                 mx + 8, my - 8, anchor="w", fill=self._MEASURE_HI,
-                font=T.font("mono", T.FS_SM), text=f"{px_len:.1f} px",
-                tags="measui")
+                font=T.font("mono", T.FS_SM), text=label, tags="measui")
 
     # ------------------------------------------------ the target's own corners
     #

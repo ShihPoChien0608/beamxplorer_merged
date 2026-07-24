@@ -1940,6 +1940,25 @@ def test_measure_sets_scale_from_line_and_length(tab):
     assert tab._upp_prov.cget("text") == "measured"
 
 
+def test_measure_line_reads_in_um_once_a_scale_exists(tab):
+    """With a µm/px scale set, the drag line is a RULER: it reports the real length, not
+    just pixels. The fixture's scale is 0.5 µm/px, so a 100 px line is 50 µm."""
+    tab._measure = True
+    tab._measure_line = [[10.0, 10.0], [110.0, 10.0]]      # 100 px
+    tab._upp.set("0.5")
+    tab._update_measure_readout()
+    assert tab._measure_um_len() == pytest.approx(50.0)
+    assert "50 µm" in tab._measure_px_lbl.cget("text")
+
+    # No scale -> px only, no µm claim.
+    tab._upp.set("")
+    tab._um_per_px = None
+    tab._update_measure_readout()
+    assert tab._measure_um_len() is None
+    assert "µm" not in tab._measure_px_lbl.cget("text").split("->")[0]
+    tab._upp.set("0.5")
+
+
 def test_measure_mode_never_routes_and_is_exclusive(tab):
     """The click is redefined in measure mode: press-drag-release draws a line,
     it does not route a device. And turning measure on clears edit/draw, because
