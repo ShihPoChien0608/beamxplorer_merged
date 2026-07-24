@@ -201,6 +201,114 @@ def test_hall_bar_dimensions_reach_the_fitter_through_the_registry():
     assert vol and all(c["width"] == pytest.approx(5.0) for c in vol)
 
 
+# ------------------------ task A: the keep shape must be on material (with task C)
+
+#: A concave chevron. Its convex hull (the task-C proxy) spans the empty wedge below the
+#: peak, so a bar inscribed in the hull lands mostly OFF the material -- the case guard A
+#: exists to catch, now that C fits inside the hull rather than the enclosing triangle.
+_CHEVRON = np.array([[0, 350], [300, 0], [600, 350], [600, 470], [300, 150], [0, 470]], float)
+
+
+def _chevron_pads():
+    """Pads aligned to a bar fitted in the CHEVRON'S HULL, so routing itself can succeed and
+    the on-material guard is what refuses."""
+    gp = G.ETCH_SHAPES["rect_bar"]["fit"](HB.convex_proxy(_CHEVRON), ctx())
+    return [mkpad(*(np.asarray(c["anchor"], float) + 500 * np.asarray(c["outDir"], float)))
+            for c in gp["contacts"]]
+
+
+def test_keep_shape_off_material_is_refused():
+    """A concave chevron: task C places the bar across the empty wedge, so the channel would
+    be etched over bare substrate. Refuse it here, not on the wafer; Force overrides."""
+    pads = _chevron_pads()
+    d = G.generate_electrode_polys(Src(), TRI, pattern="rect_bar", pads=pads,
+                                   outline=_CHEVRON, **KW)
+    assert not d["leads"] and "bare substrate" in d["msg"]
+    forced = G.generate_electrode_polys(Src(), TRI, pattern="rect_bar", pads=pads,
+                                        outline=_CHEVRON, force=True, **KW)
+    assert forced["leads"], "Force must override the on-material guard"
+
+
+def test_material_guard_also_catches_the_non_convex_shapes():
+    """The guard lives in _gen_etched, shared by every etched shape -- including the cross and
+    Corbino, which keep the TRIANGLE proxy (no convex form yet). An outline away from their
+    fit location is refused just the same."""
+    g = fit("cross")
+    corner = np.array([[10, 10], [90, 10], [50, 90]], float)   # tiny, far from TRI's centre
+    d = G.generate_electrode_polys(Src(), TRI, pattern="cross", pads=aligned_pads(g),
+                                   outline=corner, **KW)
+    assert not d["leads"] and "bare substrate" in d["msg"]
+
+
+def test_triangle_outline_routes_and_no_outline_is_unchanged():
+    """The guard must not refuse a genuinely triangular flake, and the plain path
+    (outline=None) is untouched. Uses a REALISTIC traced outline -- the triangle shrunk
+    a few px toward its centroid, as a real boundary trace sits just inside the proxy --
+    so a later threshold tweak that breaks normal flakes fails here."""
+    g = fit("rect_bar", params={"width": 40.0, "length": 150.0})
+    pads = aligned_pads(g); sp = {"width": 40.0, "length": 150.0}
+    cen = TRI.mean(0)
+    traced = cen + (TRI - cen) * 0.97          # ~a few px in from each edge
+    on = G.generate_electrode_polys(Src(), TRI, pattern="rect_bar", pads=pads,
+                                    shape_params=sp, outline=traced, **KW)
+    off = G.generate_electrode_polys(Src(), TRI, pattern="rect_bar", pads=pads,
+                                     shape_params=sp, **KW)
+    assert on["leads"], on["msg"]
+    assert off["leads"]
+
+
+def test_keep_on_material_fraction_helper():
+    keep = [np.array([[100., 100.], [200., 100.], [200., 200.], [100., 200.]])]
+    full = np.array([[0., 0.], [300., 0.], [300., 300.], [0., 300.]])
+    half = np.array([[0., 0.], [150., 0.], [150., 300.], [0., 300.]])
+    assert G._keep_on_material_frac(keep, full) == pytest.approx(1.0, abs=0.02)
+    assert G._keep_on_material_frac(keep, half) == pytest.approx(0.5, abs=0.03)
+    assert G._keep_on_material_frac(keep, None) == 1.0        # nothing to test
+
+
+# ----------------------- task C: inscribe inside the flake's convex hull, not a triangle
+
+def test_convex_proxy_simplifies_the_hull_and_stays_convex():
+    hexo = np.array([[100, 0], [300, 0], [400, 173], [300, 346],
+                     [100, 346], [0, 173]], float)
+    px = HB.convex_proxy(hexo, max_verts=8)
+    assert px is not None and 3 <= len(px) <= 8
+    # a point at the centre is inside; a point just outside the widest vertex is not
+    assert HB._inside_by([200, 173], px, 5.0)
+    assert not HB._inside_by([405, 173], px, 5.0)
+
+
+def test_convex_flake_hosts_a_bigger_bar_than_its_inscribed_triangle():
+    """The point of task C: a square/hexagonal flake keeps its area instead of losing half of
+    it to a triangle proxy."""
+    square = np.array([[0, 0], [300, 0], [300, 300], [0, 300]], float)
+    tri = np.array([[0, 0], [300, 0], [150, 300]], float)      # a triangle inside that square
+    g_sq = HB.fit_rect_bar_in_triangle(square, aspect=3.0, margin=9.0)
+    g_tri = HB.fit_rect_bar_in_triangle(tri, aspect=3.0, margin=9.0)
+    assert g_sq is not None and g_tri is not None
+    assert g_sq["L"] * g_sq["W"] > 1.5 * g_tri["L"] * g_tri["W"]
+
+
+def test_a_square_flake_routes_a_hall_bar_through_the_generator():
+    """End to end: a roughly-square flake outline yields a Hall bar via the convex proxy."""
+    sq = np.array([[30, 30], [450, 30], [450, 380], [30, 380]], float)
+    gp = G.ETCH_SHAPES["hallbar"]["fit"](HB.convex_proxy(sq), ctx())
+    pads = [mkpad(*(np.asarray(c["anchor"], float) + 300 * np.asarray(c["outDir"], float)))
+            for c in gp["contacts"]]
+    d = G.generate_electrode_polys(Src(), TRI, pattern="hallbar", pads=pads, outline=sq, **KW)
+    assert d["leads"], d["msg"]
+
+
+def test_convex_proxy_is_only_used_for_the_flagged_shapes():
+    """The cross/Corbino are NOT convex-flagged, so they must keep fitting on the triangle
+    even when an outline is present -- their incentre/inradius have no N-gon form yet."""
+    assert G.ETCH_SHAPES["hallbar"].get("convex")
+    assert G.ETCH_SHAPES["rect_bar"].get("convex")
+    assert G.ETCH_SHAPES["ribbon"].get("convex")
+    assert not G.ETCH_SHAPES["cross"].get("convex")
+    assert not G.ETCH_SHAPES["corbino"].get("convex")
+
+
 def test_rect_bar_n_terminal_routes_current_ends_plus_edge_taps():
     """N electrodes on a rectangle bar: 2 current contacts at the ends + N-2 voltage
     taps evenly along ONE edge, each routed to its own pad. The kept material stays a

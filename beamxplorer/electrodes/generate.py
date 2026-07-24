@@ -1269,14 +1269,18 @@ def _aim_corbino(v, ctx, g, pad_centers):
 #   ``lead_clear_keep`` verify no lead crosses the KEEP material. Only for shapes whose leads
 #                       can re-enter it: the others anchor at the shape's outer extremities
 #                       and leave outward, and their contacts overlap the keep by design.
+#   ``convex``          the fitter accepts a convex N-gon, so it is inscribed inside the flake's
+#                       convex hull (task C) rather than its enclosing triangle. Set for the
+#                       bars; NOT the cross/Corbino, which centre on the triangle
+#                       incentre/inradius (no N-gon form yet).
 ETCH_SHAPES = {
-    "hallbar": {"fit": _shape_hallbar, "label": "Hall bar", "hard": True,
+    "hallbar": {"fit": _shape_hallbar, "label": "Hall bar", "hard": True, "convex": True,
                 "fail": "flake too small/narrow for a Hall bar (needs a large area)"},
-    "rect_bar": {"fit": _shape_rect_bar, "label": "rectangle bar", "hard": True,
+    "rect_bar": {"fit": _shape_rect_bar, "label": "rectangle bar", "hard": True, "convex": True,
                  "fail": "flake too small/narrow for a rectangle bar of that width/length"},
     "cross": {"fit": _shape_cross, "label": "van der Pauw cross", "hard": True,
               "fail": "flake too small for a van der Pauw cross (needs room in 4 directions)"},
-    "ribbon": {"fit": _shape_ribbon, "label": "nanoribbon", "hard": True,
+    "ribbon": {"fit": _shape_ribbon, "label": "nanoribbon", "hard": True, "convex": True,
                "fail": "flake too small/narrow for a nanoribbon of that width/neck"},
     "corbino": {"fit": _shape_corbino, "label": "Corbino disc", "hard": True,
                 "aim": _aim_corbino, "lead_clear_keep": True,
@@ -1284,11 +1288,56 @@ ETCH_SHAPES = {
 }
 
 
+#: The keep shape is fitted inside the TRIANGLE PROXY. For an irregular flake that proxy is
+#: the *enclosing* triangle -- a superset of the real material -- so a channel can be
+#: geometrically valid inside it yet etched over bare substrate: a dead device that looks
+#: right in the overlay. When the caller supplies the traced ``outline``, the keep shape must
+#: sit at least this fraction on real material, or the fit is refused (task A). ``force``
+#: overrides, like the other hard etched-shape checks.
+_MIN_KEEP_ON_MATERIAL = 0.90
+
+
+def _keep_on_material_frac(keep_polys, outline):
+    """Fraction of the keep shape's area (union of ``keep_polys``) that lies inside the traced
+    material ``outline``. Rasterised on the keep shape's OWN bbox -- small, since a keep shape
+    is device-sized -- because a polygon-area test ignores holes and a concave outline has
+    them. Returns 1.0 when there is nothing to test (no keep shape, or no outline)."""
+    keeps = [np.asarray(p, float) for p in (keep_polys or [])
+             if p is not None and len(p) >= 3]
+    if not keeps or outline is None:
+        return 1.0
+    outline = np.asarray(outline, float)
+    if len(outline) < 3:
+        return 1.0
+    allk = np.vstack(keeps)
+    x0 = int(np.floor(allk[:, 0].min())); y0 = int(np.floor(allk[:, 1].min()))
+    x1 = int(np.ceil(allk[:, 0].max())); y1 = int(np.ceil(allk[:, 1].max()))
+    Wg = max(1, x1 - x0 + 1); Hg = max(1, y1 - y0 + 1)
+    step = 1
+    while (Wg // step) * (Hg // step) > 2_000_000:      # cap the raster; keep shapes are small
+        step += 1
+    from skimage.draw import polygon as _sk_poly
+    gh = max(1, Hg // step); gw = max(1, Wg // step)
+
+    def _mask(polys):
+        m = np.zeros((gh, gw), bool)
+        for p in polys:
+            rr, cc = _sk_poly((p[:, 1] - y0) / step, (p[:, 0] - x0) / step, shape=(gh, gw))
+            m[rr, cc] = True
+        return m
+
+    keepm = _mask(keeps)
+    k = int(keepm.sum())
+    if k == 0:
+        return 1.0
+    return float((keepm & _mask([outline])).sum()) / k
+
+
 def _gen_etched(v, pads, wire_px, gap_px, overhang_px, wide_mult, obstacles=None,
                 device_pads=None, bridge_check=None, deadline=None, n_terminals=2,
                 rot_deg=0.0, etch_bridges=True, hall_pairs=None, channel_w=0.0,
                 hall_spacing=None, force=False, min_clearance=None, trace=None,
-                shape="hallbar", shape_params=None):
+                shape="hallbar", shape_params=None, outline=None):
     """Generate any ETCHED device (see ``ETCH_SHAPES``): fit ``shape`` inside the flake, emit
     its **channel** (the 2D material to KEEP -- everything else in the flake is etched away),
     and route each of its contacts out to a distinct pad. Unlike the plain metal patterns
@@ -1317,7 +1366,19 @@ def _gen_etched(v, pads, wire_px, gap_px, overhang_px, wide_mult, obstacles=None
            "channel_w": (float(channel_w) if channel_w and channel_w > 0 else None),
            "gap": (float(gap_px) if gap_px and gap_px > 0 else None),
            "n_terminals": n_terminals, "hall_pairs": hall_pairs, "hall_spacing": hall_spacing}
-    g = spec["fit"](v, ctx)
+    # Task C -- inscribe inside the flake's CONVEX EXTENT, not its enclosing triangle, for the
+    # shapes flagged ``convex`` (the bars, whose fitters take a convex N-gon). A hexagonal or
+    # quadrilateral flake then hosts a device sized to its real span instead of losing half its
+    # area to a triangle proxy. Derived from the traced ``outline`` the caller already passes
+    # for the on-material guard, so A and C share one input. The cross/Corbino are not flagged:
+    # their fitters centre on the triangle incentre/inradius, which have no N-gon form yet.
+    fit_v = v
+    if spec.get("convex") and outline is not None:
+        from . import hallbar as _hb
+        proxy = _hb.convex_proxy(outline, max_verts=8)
+        if proxy is not None and len(proxy) >= 3:
+            fit_v = proxy
+    g = spec["fit"](fit_v, ctx)
     if g is None:
         return fail(spec["fail"])
     # Assign the terminals to pads by GLOBAL min-length matching (non-crossing, best pad
@@ -1374,6 +1435,19 @@ def _gen_etched(v, pads, wire_px, gap_px, overhang_px, wide_mult, obstacles=None
             if any(polygons_overlap(np.asarray(lead, float), ch, 0.0) for ch in channel):
                 return fail(f"lead {i + 1} would cross the {spec['label']} channel "
                             f"(shorting it) - no pad reachable through the escape slot")
+    # Task A -- refuse a keep shape that lands off the material. Only fires when the caller
+    # passes the traced outline (the smart / scan / DL paths do; the plain triangle path
+    # leaves it None and is unchanged). For a triangular flake the outline ~ the proxy, so
+    # the keep shape is ~fully on material and this passes; for a concave one a channel in a
+    # notch is caught here instead of on the wafer.
+    if outline is not None and not force:
+        frac = _keep_on_material_frac(channel, outline)
+        if frac < _MIN_KEEP_ON_MATERIAL:
+            return fail(f"the {spec['label']} would be etched partly over bare substrate "
+                        f"(only {frac * 100:.0f}% of it lands on the flake; needs "
+                        f">= {_MIN_KEEP_ON_MATERIAL * 100:.0f}%) -- this target is not "
+                        f"triangular enough for a {spec['label']}. Draw the shape by hand, "
+                        f"pick a smaller size, or Force.")
     # Large-area exposure: the flake neighbourhood to etch, with the keep shape (channel) as
     # the unexposed hole. generate_electrode_polys extends it with detected stray shorting
     # material so ONE exposure shapes the device AND clears the parallel connection.
@@ -1556,7 +1630,7 @@ def generate_electrode_polys(source, v, *, pattern="fet2", pad_thresh=0.85,
                              shape_params=None, etch_around=False, etch_margin_px=25.0,
                              etch_keep_metal=False, virtual_pads=False,
                              force_virtual_pads=False, virtual_pad_px=None,
-                             virtual_pad_dist_px=None):
+                             virtual_pad_dist_px=None, outline=None):
     """Generate an electrode set for flake ``v`` (3x2 px) using the autodraw engine.
 
     Routes to the **real** bright square contact pads detected in the image
@@ -1617,7 +1691,8 @@ def generate_electrode_polys(source, v, *, pattern="fet2", pad_thresh=0.85,
     gen = {"fet3": _gen_fet3, "fet2": _gen_fet2, "hall": _gen_hall,
            "fetn": _gen_fetn}.get(pattern)
     if gen is None and pattern in ETCH_SHAPES:      # every etched device shares one generator
-        gen = lambda *a, **k: _gen_etched(*a, shape=pattern, shape_params=shape_params, **k)
+        gen = lambda *a, **k: _gen_etched(*a, shape=pattern, shape_params=shape_params,
+                                          outline=outline, **k)
     if gen is None:
         return {**empty, "msg": f"unknown pattern '{pattern}'"}
     base = win if win else int(max(1000, 10 * side) if pattern == "hall"

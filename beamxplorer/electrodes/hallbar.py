@@ -109,15 +109,17 @@ def hall_bar_geometry(center, direction, L, W, *, n_pairs=2, arm_w=None, arm_len
 
 
 def _inside_by(pt, v, margin):
-    """True if ``pt`` lies inside triangle ``v`` AND is at least ``margin`` px from all three
-    edges. A triangle is convex, so this is exact: the point must be on the inward side of
-    every edge by at least ``margin``."""
-    pt = np.asarray(pt, float); v = np.asarray(v, float); cen = v.mean(0)
-    for i in range(3):
-        a = v[i]; d = v[(i + 1) % 3] - a
+    """True if ``pt`` lies inside CONVEX polygon ``v`` (3x2 triangle, or any convex N-gon)
+    AND is at least ``margin`` px from every edge. Convexity makes this exact: the point must
+    be on the inward side of every edge by at least ``margin``. The proxy is always a convex
+    hull, so this holds -- do NOT pass a concave polygon, for which a per-edge half-plane test
+    is wrong."""
+    pt = np.asarray(pt, float); v = np.asarray(v, float); cen = v.mean(0); n_v = len(v)
+    for i in range(n_v):
+        a = v[i]; d = v[(i + 1) % n_v] - a
         n = np.array([-d[1], d[0]], float); ln = float(np.hypot(*n))
         if ln < 1e-9:
-            return False                             # degenerate edge
+            continue                                 # degenerate/duplicate vertex -> skip edge
         n /= ln
         if np.dot(n, cen - a) < 0:
             n = -n                                  # inward normal
@@ -160,12 +162,8 @@ def fit_hall_bar_in_triangle(v, *, n_pairs=2, aspect=3.0, margin=3.0, min_width=
     ``None`` is the historical behaviour (sweep down from the longest edge), unchanged.
     ``arm_len`` / ``arm_w`` (px) likewise pin the transverse voltage arms, which otherwise
     follow ``arm_len_frac`` / ``arm_w_frac`` of the fitted W."""
-    v = np.asarray(v, float); cen = v.mean(0)
-    e = [(v[i], v[(i + 1) % 3]) for i in range(3)]
-    (a, b) = max(e, key=lambda s: np.hypot(*(s[1] - s[0])))
-    d = _unit(b - a); p = np.array([-d[1], d[0]])
-    if np.dot(p, cen - (a + b) / 2.0) < 0:          # p points into the triangle
-        p = -p
+    v = np.asarray(v, float)
+    a, b, d, p = _long_edge(v)                       # longest edge; p points inward (N-gon ok)
     edge_len = float(np.hypot(*(b - a)))
 
     shrink = (0.72, 0.6, 0.5, 0.42, 0.34, 0.28, 0.22, 0.17)
@@ -216,12 +214,47 @@ def _inradius(v):
     return area / s if s > 1e-9 else 0.0
 
 
+def _simplify_convex(hull, max_verts):
+    """Drop the least-significant corners of a CONVEX polygon until <= ``max_verts`` remain.
+    Each removal replaces a corner by the chord across it, so the result stays convex and is a
+    SUBSET of the input -- it never claims material the hull did not."""
+    h = [np.asarray(p, float) for p in np.asarray(hull, float)]
+    while len(h) > max_verts:
+        n = len(h)
+
+        def _corner_area(i):
+            a = h[(i - 1) % n]; b = h[i]; c = h[(i + 1) % n]
+            return abs((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]))
+
+        h.pop(min(range(n), key=_corner_area))
+    return np.array(h, float)
+
+
+def convex_proxy(pts, *, max_verts=8):
+    """The flake's convex extent as an ``Nx2`` [x,y] CCW polygon of at most ``max_verts``
+    vertices -- the etch proxy for a NON-triangular flake, so a bar shape inscribes inside the
+    real convex span instead of its enclosing triangle. ``pts`` is any point set (a traced
+    outline, a hull, a mask's coords). ``None`` if fewer than 3 usable points.
+
+    A convex hull can only OVERSHOOT a concave flake, never a convex one; the on-material guard
+    in ``generate._gen_etched`` backstops the concave case, so the two are used together."""
+    from . import _imageops as _io
+    pts = np.asarray(pts, float)
+    if pts.ndim != 2 or pts.shape[0] < 3:
+        return None
+    hull = np.asarray(_io.convex_hull_xy(pts), float)
+    if len(hull) < 3:
+        return None
+    return _simplify_convex(hull, max_verts)
+
+
 def _long_edge(v):
-    """``(a, b, d, p)`` for the LONGEST edge of ``v``: its two ends, its unit direction ``d``
-    and the unit normal ``p`` pointing INTO the triangle. Shapes align to this edge -- it is
-    the widest span the flake offers, so the biggest device fits along it."""
-    v = np.asarray(v, float); cen = v.mean(0)
-    (a, b) = max([(v[i], v[(i + 1) % 3]) for i in range(3)],
+    """``(a, b, d, p)`` for the LONGEST edge of ``v`` (triangle or any convex N-gon): its two
+    ends, its unit direction ``d`` and the unit normal ``p`` pointing INTO the polygon. Shapes
+    align to this edge -- it is the widest straight span the flake offers, so the biggest
+    device fits along it."""
+    v = np.asarray(v, float); cen = v.mean(0); n = len(v)
+    (a, b) = max(((v[i], v[(i + 1) % n]) for i in range(n)),
                  key=lambda s: np.hypot(*(s[1] - s[0])))
     d = _unit(b - a); p = np.array([-d[1], d[0]])
     if np.dot(p, cen - (a + b) / 2.0) < 0:

@@ -4094,7 +4094,12 @@ class AutoDrawTab(Tab):
             virtual_pads=P["virtual_pads"],
             force_virtual_pads=P["force_virtual_pads"],
             virtual_pad_px=P["virtual_pad_px"],
-            virtual_pad_dist_px=P["virtual_pad_dist_px"])
+            virtual_pad_dist_px=P["virtual_pad_dist_px"],
+            # The traced material boundary, so an etched shape is REFUSED rather
+            # than cut over bare substrate when the proxy triangle overshoots an
+            # irregular flake (task A). None on the plain triangle path.
+            outline=(np.asarray(outline, float)
+                     if outline is not None and len(outline) >= 3 else None))
         # Normalise every ribbon to a float64 array ONCE, here. Everything
         # downstream (res.polys, obstacles) then references these same array
         # objects, so an in-place vertex drag shows up in the design without a
