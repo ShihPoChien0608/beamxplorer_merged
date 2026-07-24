@@ -399,7 +399,7 @@ class AutoDrawTab(Tab):
         self._build_find(rbody)     # collapsed: whole-frame target scan
         self._build_calib(rbody)    # collapsed: measure a line -> set µm/px
         self._build_align(rbody)    # collapsed: image -> alignment layer (GDS 63)
-        self._build_scan(rbody)     # collapsed, last: setup, not the main path
+        self._build_scan()          # off-canvas state; opened via the Scan… button
         self._side_wheel()          # the column is built; give it a mouse wheel
         self._update_gate()         # panel starts at step 1, not falsely live
 
@@ -552,21 +552,42 @@ class AutoDrawTab(Tab):
                 # so the registry below is the ONE place a key's meaning lives.
                 c.bind(seq, lambda e, k=key: self._fire_key(k), add="+")
         c.bind("<Configure>", lambda e: self._img is not None and self._repaint())
-        nav = ttk.Frame(sec.body, style="Card.TFrame")
-        nav.pack(fill="x", pady=(T.PAD_S, 0))
+        # The touchpad toggle and the permanent key list used to be two rows under
+        # the canvas, costing ~58 px of its height for things read once. They now
+        # live in the Help popup (see _help_dialog). `_touch_var` is created here
+        # so it persists whether or not the popup is open.
         self._touch_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(nav, variable=self._touch_var, style="TCheckbutton",
+
+    def _help_dialog(self):
+        """Navigation help: the canvas keys and the touchpad toggle.
+
+        The key list stays generated from `_key_hint_text()` -- the SAME registry
+        the bindings come from -- so a key still cannot be added without the
+        operator being told, it is just told here rather than on a permanent row."""
+        dlg = tk.Toplevel(self.app.root)
+        dlg.title("AutoDraw — navigation help")
+        dlg.configure(bg=T.CARD)
+        dlg.transient(self.app.root)
+        W.set_window_icon(dlg)
+        ttk.Label(dlg, text="Mouse", style="SectionTitle.TLabel"
+                  ).pack(anchor="w", padx=T.PAD_L, pady=(T.PAD_L, T.PAD_S))
+        ttk.Label(dlg, text="Click a flake to fit a target · drag to pan · wheel "
+                  "zooms on the cursor · middle-drag always pans · right-click a "
+                  "route to edit it.", style="Muted.TLabel", wraplength=360,
+                  justify="left").pack(anchor="w", padx=T.PAD_L)
+        ttk.Label(dlg, text="Keys over the view", style="SectionTitle.TLabel"
+                  ).pack(anchor="w", padx=T.PAD_L, pady=(T.PAD_L, T.PAD_S))
+        ttk.Label(dlg, text=self._key_hint_text(), style="Muted.TLabel",
+                  wraplength=360, justify="left").pack(anchor="w", padx=T.PAD_L)
+        ttk.Checkbutton(dlg, variable=self._touch_var, style="TCheckbutton",
                         command=self._toggle_touchpad,
                         text="Touchpad mode — two-finger scroll pans · Shift "
                              "scroll = horizontal · Ctrl scroll / pinch = zoom"
-                        ).pack(side="left")
-        # The PERMANENT record of the keys. It has to be a widget, not canvas
-        # text: see _hint above. Mirrors camera.py's "WASD / arrow keys move the
-        # stage" note, which is the pattern that survives a redraw.
-        self._keys_note = ttk.Label(sec.body, text=self._key_hint_text(),
-                                    style="Muted.TLabel", wraplength=_VIEW_W,
-                                    justify="left")
-        self._keys_note.pack(anchor="w", pady=(T.PAD_S, 0))
+                        ).pack(anchor="w", padx=T.PAD_L, pady=(T.PAD_L, 0))
+        ttk.Button(dlg, text="Done", style="Accent.TButton", command=dlg.destroy
+                   ).pack(anchor="e", padx=T.PAD_L, pady=T.PAD_L)
+        self._help_win = dlg
+        return dlg
 
     # ------------------------------------------------------------ canvas keys
     #
@@ -623,12 +644,21 @@ class AutoDrawTab(Tab):
         self._repaint()
 
     def _build_source(self, parent):
-        """Where the frame comes from — ONE toolbar row, directly above the view.
+        """The frame-source + I/O TOOLBAR, one row directly above the view.
 
-        It was a Section of its own in the left column, spending ~120 px of the
-        canvas's height on what fits comfortably on a line."""
+        Everything that starts or saves a session lives here so the operator never
+        leaves the picture to do it: grab / open a frame, open the Scan popup,
+        save / open a project, read or set the scale. Scan & Stitch and the
+        project buttons used to be sections/rows elsewhere; folding them onto this
+        line is what buys the canvas its height back (~90 px vs the old stack).
+        The keys and touchpad toggle move behind the Help button on the right."""
         row = ttk.Frame(parent, style="Card.TFrame")
         row.pack(fill="x")
+
+        def _sep():
+            ttk.Separator(row, orient="vertical").pack(side="left", fill="y",
+                                                       padx=T.PAD, pady=1)
+
         self._grab_btn = ttk.Button(row, text="Grab From Camera",
                                     style="Accent.TButton",
                                     command=self._grab_camera)
@@ -636,12 +666,24 @@ class AutoDrawTab(Tab):
         self._open_btn = ttk.Button(row, text="Open Image…", style="TButton",
                                     command=self._open_image)
         self._open_btn.pack(side="left", padx=(T.PAD_S, 0))
+        ttk.Button(row, text="Scan…", style="TButton",
+                   command=self._scan_dialog).pack(side="left", padx=(T.PAD_S, 0))
+        _sep()
+        ttk.Button(row, text="Save…", style="Ghost.TButton",
+                   command=self._save_project).pack(side="left")
+        ttk.Button(row, text="Open…", style="Ghost.TButton",
+                   command=self._load_project).pack(side="left", padx=(T.PAD_S, 0))
+        _sep()
         self._upp = W.LabeledField(row, "Scale", unit="µm/px", width=8,
                                    initial="0.5076")
-        self._upp.pack(side="left", padx=(T.PAD_L, 0))
+        self._upp.pack(side="left")
         self._upp_prov = ttk.Label(row, text="default (1.97 px/µm)",
                                    style="Muted.TLabel")
         self._upp_prov.pack(side="left", padx=(T.PAD_S, 0))
+        # Help sits at the far right: navigation keys + the touchpad toggle, out
+        # of the way until wanted (see _help_dialog).
+        ttk.Button(row, text="Help", style="Ghost.TButton",
+                   command=self._help_dialog).pack(side="right")
 
     def _build_find(self, parent):
         """Whole-frame target scan. Distinct from "Scan & Stitch" below, which
@@ -1012,45 +1054,102 @@ class AutoDrawTab(Tab):
         self._do_route(float(t.centroid[0]), float(t.centroid[1]),
                        tri=np.asarray(t.triangle, float), outline=t.outline)
 
-    def _build_scan(self, parent):
-        # Collapsed: a chip is scanned once at the start of a session, and this
-        # panel then charged the canvas ~200 px of height for the rest of it.
-        sec = self._collapsible(
-            parent, "Scan & Stitch",
-            "Move the stage over a grid, stitch a mosaic to route on",
-            expanded=False)
-        sec.pack(fill="x", pady=(T.PAD_L, 0))
-        self._scan_sec = sec
-        self._grid = W.LabeledField(sec.body, "Grid (cols×rows)", unit="",
+    def _build_scan(self):
+        """Create the scan STATE, off-canvas. Scan & Stitch was a rail section
+        charging the canvas ~200 px for a thing done once a session; it is now the
+        'Scan…' toolbar button opening :meth:`_scan_dialog`. The fields live on a
+        hidden holder so their vars persist (calibration is read by tests and by
+        `_do_scan`) while the dialog is rebuilt each open, like the Settings one."""
+        holder = ttk.Frame(self)                # parented, never packed
+        self._scan_holder = holder
+        self._grid = W.LabeledField(holder, "Grid (cols×rows)", unit="",
                                     width=8, initial="2x2")
-        self._grid.pack(fill="x")
-        self._overlap = W.LabeledField(sec.body, "Overlap", unit="%",
+        self._overlap = W.LabeledField(holder, "Overlap", unit="%",
                                        width=8, initial="30")
-        self._overlap.pack(fill="x")
-        # Camera<->stage calibration. Without a measured one the scan can only
-        # assume the camera is square to the stage, and every tile inherits that
-        # error -- so the path is a first-class field, not a hidden default.
-        self._calib = W.LabeledField(sec.body, "Calibration", unit="",
+        self._calib = W.LabeledField(holder, "Calibration", unit="",
                                      width=22, initial="")
-        self._calib.pack(fill="x")
-        cbrow = ttk.Frame(sec.body, style="Card.TFrame")
-        cbrow.pack(fill="x")
+        # Widgets the dialog owns and the async scan touches: created per-open, so
+        # every access from outside the dialog is guarded (see _scan_ui).
+        self._scan_btn = None
+        self._scan_note = None
+        self._calib_prov = None
+        self._calib_summary = ("none — assumes no rotation", T.MUTED)
+        self._autoload_calib()
+
+    def _scan_ui(self, attr):
+        """A dialog-owned widget only if it currently exists -- the scan can finish
+        after the popup is closed, and configuring a dead widget raises."""
+        w = getattr(self, attr, None)
+        try:
+            return w if (w is not None and w.winfo_exists()) else None
+        except Exception:
+            return None
+
+    def _scan_msg(self, text, color=T.MUTED):
+        """Write the scan note IF the popup is open. The status chip in the header
+        (via _set_status) is the always-visible channel, so nothing is lost when
+        the note's popup is closed."""
+        lbl = self._scan_ui("_scan_note")
+        if lbl is not None:
+            lbl.configure(text=text, foreground=color)
+
+    def _scan_enable(self, on):
+        """Enable/disable the run button only while the popup owns it."""
+        btn = self._scan_ui("_scan_btn")
+        if btn is not None:
+            btn.state(["!disabled"] if on else ["disabled"])
+
+    def _scan_dialog(self):
+        """Grid / overlap / calibration + the Scan Chip run button, in a popup."""
+        dlg = tk.Toplevel(self.app.root)
+        dlg.title("Scan & Stitch")
+        dlg.configure(bg=T.CARD)
+        dlg.transient(self.app.root)
+        W.set_window_icon(dlg)
+        ttk.Label(dlg, text="Move the stage over a grid and stitch a mosaic to "
+                  "route on. Moves the stage only — no laser.",
+                  style="Secondary.TLabel", wraplength=360, justify="left"
+                  ).pack(anchor="w", padx=T.PAD_L, pady=(T.PAD_L, T.PAD))
+
+        def _row(label, var, width, unit=""):
+            r = ttk.Frame(dlg, style="Card.TFrame")
+            r.pack(fill="x", padx=T.PAD_L, pady=T.PAD_S)
+            r.columnconfigure(0, minsize=110)
+            ttk.Label(r, text=label, style="Secondary.TLabel"
+                      ).grid(row=0, column=0, sticky="w")
+            ttk.Entry(r, textvariable=var, width=width, style="Mono.TEntry",
+                      font=T.font("mono", T.FS_MD)).grid(row=0, column=1, sticky="w")
+            if unit:
+                ttk.Label(r, text=unit, style="Muted.TLabel"
+                          ).grid(row=0, column=2, sticky="w", padx=(T.PAD_S, 0))
+            return r
+
+        _row("Grid (cols×rows)", self._grid.var, 8)
+        _row("Overlap", self._overlap.var, 8, "%")
+        _row("Calibration", self._calib.var, 26)
+        cbrow = ttk.Frame(dlg, style="Card.TFrame")
+        cbrow.pack(fill="x", padx=T.PAD_L)
         ttk.Button(cbrow, text="Browse…", style="TButton",
                    command=self._pick_calib).pack(side="left")
-        self._calib_prov = ttk.Label(cbrow, text="none — assumes no rotation",
-                                     style="Muted.TLabel", wraplength=200,
+        self._calib_prov = ttk.Label(cbrow, text=self._calib_summary[0],
+                                     foreground=self._calib_summary[1],
+                                     style="Muted.TLabel", wraplength=240,
                                      justify="left")
         self._calib_prov.pack(side="left", padx=(T.PAD, 0))
-        brow = ttk.Frame(sec.body, style="Card.TFrame")
-        brow.pack(fill="x", pady=(T.PAD_S, 0))
+        self._show_calib()                      # refresh provenance into the label
+        brow = ttk.Frame(dlg, style="Card.TFrame")
+        brow.pack(fill="x", padx=T.PAD_L, pady=(T.PAD, T.PAD_S))
         self._scan_btn = ttk.Button(brow, text="Scan Chip", style="Accent.TButton",
                                     command=self._do_scan)
         self._scan_btn.pack(side="left")
+        ttk.Button(brow, text="Done", style="Ghost.TButton", command=dlg.destroy
+                   ).pack(side="left", padx=(T.PAD, 0))
         self._scan_note = ttk.Label(
-            sec.body, text="Connect to the rig, then scan. Moves the stage only "
-            "— no laser.", style="Muted.TLabel", wraplength=240, justify="left")
-        self._scan_note.pack(anchor="w", pady=(T.PAD_S, 0))
-        self._autoload_calib()
+            dlg, text="Connect to the rig, then scan.", style="Muted.TLabel",
+            wraplength=360, justify="left")
+        self._scan_note.pack(anchor="w", padx=T.PAD_L, pady=(0, T.PAD_L))
+        self._scan_win = dlg
+        return dlg
 
     # ------------------------------------------------------- calibration
 
@@ -1087,15 +1186,20 @@ class AutoDrawTab(Tab):
         return info, ""
 
     def _show_calib(self, path=None):
-        """Reflect the calibration's provenance in the UI -- measured vs assumed."""
+        """Reflect the calibration's provenance -- measured vs assumed. The summary
+        is cached so the Scan popup can show current state on open; the label is
+        updated only when the popup is actually mounted (it owns the widget)."""
         info, why = self._load_calib()
         if info is None:
-            self._calib_prov.configure(
-                text=("none — assumes no rotation" if why == "no calibration set"
-                      else f"unusable: {why}"),
-                foreground=T.MUTED if why == "no calibration set" else T.RED)
-            return None
-        self._calib_prov.configure(text=info["summary"], foreground=T.GREEN)
+            text = ("none — assumes no rotation" if why == "no calibration set"
+                    else f"unusable: {why}")
+            color = T.MUTED if why == "no calibration set" else T.RED
+        else:
+            text, color = info["summary"], T.GREEN
+        self._calib_summary = (text, color)
+        lbl = self._scan_ui("_calib_prov")
+        if lbl is not None:
+            lbl.configure(text=text, foreground=color)
         return info
 
     # ----------------------------------------------------------- scan / stitch
@@ -1107,9 +1211,8 @@ class AutoDrawTab(Tab):
                             "warn")
             return
         if not self.bridge.connected or self.bridge.bx is None:
-            self._scan_note.configure(
-                text="Not connected — connect to the rig (or --sim) first.",
-                foreground=T.AMBER)
+            self._scan_msg("Not connected — connect to the rig (or --sim) first.",
+                           T.AMBER)
             self.bridge.log("Connect to the rig first to scan", "warn")
             return
         try:
@@ -1122,7 +1225,7 @@ class AutoDrawTab(Tab):
             overlap = max(0.0, min(0.9, float(self._overlap.get() or 30) / 100.0))
         except ValueError:
             self.bridge.log("Grid must be like '2x2'; overlap a percent", "warn")
-            self._scan_note.configure(text="Bad grid/overlap.", foreground=T.RED)
+            self._scan_msg("Bad grid/overlap.", T.RED)
             return
         np = self._mods["np"]
         bx = self.bridge.bx
@@ -1143,9 +1246,8 @@ class AutoDrawTab(Tab):
         else:
             upp = self._upp.get_float(self._um_per_px)
             if not upp or upp <= 0:
-                self._scan_note.configure(
-                    text="Set a valid µm/px scale, or load a calibration.",
-                    foreground=T.AMBER)
+                self._scan_msg("Set a valid µm/px scale, or load a calibration.",
+                               T.AMBER)
                 return
             M = ar.M_lin_from_scale(upp)
             if why != "no calibration set":
@@ -1155,12 +1257,11 @@ class AutoDrawTab(Tab):
                             "tiles may drift", "warn")
         self._show_calib()
 
-        self._scan_btn.state(["disabled"])
+        self._scan_enable(False)
         self._grab_btn.state(["disabled"])
         self._open_btn.state(["disabled"])
         self._set_status(f"Scanning {nx}×{ny}…", T.AMBER)
-        self._scan_note.configure(
-            text=f"Scanning {nx}×{ny} (overlap {overlap:.0%})…", foreground=T.MUTED)
+        self._scan_msg(f"Scanning {nx}×{ny} (overlap {overlap:.0%})…", T.MUTED)
 
         def on_event(*a, **k):
             ev = k or (a[0] if a and isinstance(a[0], dict) else {})
@@ -1208,19 +1309,18 @@ class AutoDrawTab(Tab):
             self.bridge.log(f"scan pin unavailable ({e}) — design not pinned",
                             "warn")
         self._set_status(f"Mosaic {w}×{h} — click a flake", T.GREEN)
-        self._scan_note.configure(
-            text=f"Stitched {w}×{h} mosaic. Click flakes to route (in-situ pinned).",
-            foreground=T.MUTED)
+        self._scan_msg(f"Stitched {w}×{h} mosaic. Click flakes to route "
+                       "(in-situ pinned).", T.MUTED)
         self._scan_done_ui()
 
     def _scan_failed(self, msg):
         self._set_status("Scan failed", T.RED)
-        self._scan_note.configure(text=f"Scan failed: {msg}", foreground=T.RED)
+        self._scan_msg(f"Scan failed: {msg}", T.RED)
         self.bridge.log(f"Scan failed: {msg}", "error")
         self._scan_done_ui()
 
     def _scan_done_ui(self):
-        self._scan_btn.state(["!disabled"])
+        self._scan_enable(True)
         self._grab_btn.state(["!disabled"])
         self._open_btn.state(["!disabled"])
 
@@ -1513,12 +1613,8 @@ class AutoDrawTab(Tab):
                    command=self._apply_learned).pack(side="left", padx=(T.PAD, 0))
         ttk.Button(brow3, text="Admin…", style="Ghost.TButton",
                    command=self._admin_dialog).pack(side="left", padx=(T.PAD, 0))
-        brow4 = ttk.Frame(body, style="Card.TFrame")
-        brow4.pack(anchor="w", pady=(T.PAD_S, 0))
-        ttk.Button(brow4, text="Save project…", style="Ghost.TButton",
-                   command=self._save_project).pack(side="left")
-        ttk.Button(brow4, text="Open project…", style="Ghost.TButton",
-                   command=self._load_project).pack(side="left", padx=(T.PAD, 0))
+        # Save/Open project moved to the frame-source toolbar (Save… / Open…),
+        # next to Grab / Open Image, so I/O lives on one row above the view.
 
         self._attach_tooltips()
         self._apply_pattern_visibility()

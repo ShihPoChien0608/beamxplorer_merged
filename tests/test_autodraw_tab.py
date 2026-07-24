@@ -133,7 +133,6 @@ def tab(cockpit):
     t._edit = False
     t._edit_var.set(False)
     t._one_step_var.set(False)          # two-step is the default
-    t._scan_sec.set_open(False)         # collapsed, as it is built
     t._find_sec.set_open(False)
     t._align_sec.set_open(False)
     t._align_thresh.set("")
@@ -646,30 +645,36 @@ def test_the_side_column_scrolls(tab):
     leaves. Before it scrolled, the Run Strip's last step sat below the window —
     and a step that cannot be reached is a step that does not exist."""
     for name, w in (("Generate", tab._gen_btn),
-                    ("Expose", tab._steps["expose"]),
-                    ("Scan Chip", tab._scan_btn)):
+                    ("Expose", tab._steps["expose"])):
         assert _under(w, tab._side.body), f"{name} is outside the scroller"
 
 
-def test_scan_and_stitch_starts_collapsed_and_still_works(tab, cockpit):
-    """A chip is scanned once at the start of a session and the panel charged the
-    canvas ~200 px for the rest of it. Collapsed is not the same as gone."""
+def test_scan_lives_in_a_popup_off_the_canvas(tab, cockpit):
+    """Scan & Stitch is a chip-start task that used to charge the canvas ~200 px as
+    a rail section; it is now the 'Scan…' toolbar popup. Its STATE persists off the
+    canvas (calibration is read by _do_scan and by test_scan_calib) and the run
+    button + note are built only when the popup opens."""
     app, root = cockpit
-    # The panel's BODY is what folds. A descendant's own manager cannot see it:
-    # `_scan_btn` stays packed into its row whether or not that row's section is.
-    body = tab._scan_sec.body
-    assert not tab._scan_sec.is_open(), "Scan & Stitch is open by default again"
-    assert not body.winfo_manager(), "a collapsed panel still takes its height"
+    # State fields exist and hold their defaults, without anything on the canvas.
+    assert tab._grid.get() == "2x2" and tab._overlap.get() == "30"
+    assert not _under(tab._grid, tab._side.body), "scan fields leaked into the rail"
+    assert tab._scan_btn is None, "the run button is built with the popup, not before"
 
-    tab._scan_sec.set_open(True)
+    dlg = tab._scan_dialog()
     root.update()
-    assert body.winfo_manager(), "opening Scan & Stitch showed nothing"
-    assert tab._scan_btn.winfo_manager() and tab._calib.winfo_manager(), \
-        "Scan & Stitch opened empty"
-
-    tab._scan_sec.set_open(False)
-    root.update()
-    assert not body.winfo_manager()
+    try:
+        assert tab._scan_btn is not None and tab._scan_btn.winfo_exists(), \
+            "the popup did not build the Scan Chip button"
+        # the popup's entries drive the SAME vars the scan reads
+        tab._grid.var.set("3x3")
+        assert tab._grid.get() == "3x3"
+    finally:
+        dlg.destroy()
+        root.update()
+    # After close, the run button is gone but the state (vars) is intact.
+    assert not tab._scan_ui("_scan_btn"), "a dead popup widget is still referenced"
+    assert tab._grid.get() == "3x3"
+    tab._grid.var.set("2x2")
 
 
 # ---------------------------------------------------------------- layers
@@ -1213,24 +1218,32 @@ def test_every_registered_key_is_really_bound_on_the_canvas(tab):
             assert tab.canvas.bind(seq), f"{seq} is registered but not bound"
 
 
-def test_the_key_list_is_written_down_somewhere_permanent(tab, cockpit):
-    """The canvas hint that used to document the keys is destroyed by the first
-    _render_view (`canvas.delete("all")`), so a key documented only there is
-    invisible in every state that matters."""
+def test_the_key_list_is_documented_off_the_canvas(tab, cockpit):
+    """The canvas hint that shows the keys is destroyed by the first _render_view
+    (`canvas.delete("all")`), so the durable record must live somewhere else — now
+    the Help popup. A key documented only on the canvas is invisible in every state
+    that matters."""
     app, root = cockpit
-    tab._repaint()                                  # what wiped the old hint
+    tab._repaint()                                  # what wipes the canvas hint
     root.update()
-
-    hints = [t for t in _texts(tab) if "WASD" in t]
-    assert hints, "no permanent record of the canvas keys anywhere on the tab"
-    assert any("G" in t for t in hints), "the G key is not written down"
     assert not any("WASD" in t for t in _canvas_texts(tab)), \
         "the key list is a canvas item again — the next repaint deletes it"
 
+    dlg = tab._help_dialog()
+    root.update()
+    try:
+        texts = _texts(dlg)
+        assert any("WASD" in t for t in texts), "Help does not list the pan keys"
+        assert any("G" in t for t in texts), "Help does not list the G key"
+    finally:
+        dlg.destroy()
+        root.update()
 
-def test_the_hint_lists_every_key_that_is_bound(tab):
-    """So a key cannot be added without the operator being told about it."""
-    txt = tab._keys_note.cget("text")
+
+def test_the_help_text_lists_every_key_that_is_bound(tab):
+    """So a key cannot be added without the operator being told about it. The Help
+    popup renders `_key_hint_text()`, so asserting on that is asserting on Help."""
+    txt = tab._key_hint_text()
     for _key, lbl, what in tab._canvas_keys():
         assert lbl in txt and what in txt, f"{lbl} is bound but undocumented"
 
