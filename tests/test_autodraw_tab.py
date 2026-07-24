@@ -124,6 +124,7 @@ def tab(cockpit):
     t._draw = False
     t._draw_pts = []
     t._draw_var.set(False)
+    t._draw_mode_label.set(t._DRAW_MODES[0][0])     # Route, as it is built
     t._measure = False
     t._measure_line = None
     t._mdrag = None
@@ -1530,11 +1531,16 @@ def test_a_two_step_device_keeps_the_outline_traced_for_its_target(tab):
 
 # ------------------------------------------------------- the manual draw tool
 
-def _draw(tab, *pts):
+def _draw(tab, *pts, finish=True):
+    """Draw a shape and close it. A shape is now N corners closed by Enter, not exactly
+    three that auto-finish, so the helper closes explicitly; `finish=False` leaves it open
+    for the tests that are about the partial state."""
     tab._draw_var.set(True)
     tab._toggle_draw()
     for p in pts:
         tab._draw_add_point(*p)
+    if finish:
+        tab._finish_draw()
 
 
 def test_three_clicks_in_draw_mode_route_the_operators_triangle(tab, monkeypatch):
@@ -1544,13 +1550,17 @@ def test_three_clicks_in_draw_mode_route_the_operators_triangle(tab, monkeypatch
     monkeypatch.setattr(tab, "_do_route",
                         lambda ix, iy, force=False, tri=None, **k:
                         routed.append((ix, iy, force, tri)))
-    _draw(tab, *_TRI[:2])
-    assert not routed, "must wait for all three corners"
+    _draw(tab, *_TRI[:2], finish=False)
+    assert not routed, "must wait for a closed shape"
     assert tab._draw, "two corners in, still drawing"
 
     tab._draw_add_point(*_TRI[2])
-    assert not tab._draw, "the third corner leaves draw mode"
-    assert routed, "the finished triangle was never routed"
+    assert tab._draw, "a third corner no longer auto-closes -- a shape can have N of them"
+    assert not routed, "nothing is routed until the shape is closed"
+
+    tab._finish_draw()                              # Enter / double-click
+    assert not tab._draw, "closing the shape leaves draw mode"
+    assert routed, "the finished shape was never routed"
     ix, iy, force, tri = routed[0]
     assert np.allclose(tri, _TRI), "the routed triangle is not the drawn one"
     assert (ix, iy) == pytest.approx((75.0, 70.0)), "routed off its centroid"
@@ -1620,13 +1630,75 @@ def test_draw_mode_is_visible_on_the_canvas(tab, cockpit):
     tab._toggle_draw()
     root.update()
     assert tab.canvas.find_withtag("drawui"), "draw mode is invisible"
-    assert any("corner 1 of 3" in t for t in _canvas_texts(tab, "drawui"))
+    texts = _canvas_texts(tab, "drawui")
+    assert any("DRAW" in t for t in texts), texts
+    assert any("0 corners" in t for t in texts), texts
 
     tab._draw_add_point(*_TRI[0])
     root.update()
-    assert any("corner 2 of 3" in t for t in _canvas_texts(tab, "drawui")), \
+    assert any("1 corner" in t for t in _canvas_texts(tab, "drawui")), \
         "no progress shown after the first corner"
-    assert "corner 2 of 3" in tab._step_note.cget("text")
+    assert "1 corner" in tab._step_note.cget("text")
+
+
+def _set_draw_mode(tab, code):
+    for label, c in tab._DRAW_MODES:
+        if c == code:
+            tab._draw_mode_label.set(label)
+            return
+    raise AssertionError(f"no draw mode {code}")
+
+
+#: A five-sided shape -- the point being that it is NOT three corners.
+_PENTA = ((40.0, 40.0), (120.0, 30.0), (150.0, 100.0), (90.0, 150.0), (30.0, 110.0))
+
+
+def test_a_drawn_shape_can_have_more_than_three_corners(tab, monkeypatch):
+    """The picker used to demand exactly three clicks. A flake is not always a triangle,
+    and a film you want to cut to shape never is."""
+    routed = []
+    monkeypatch.setattr(tab, "_do_route",
+                        lambda ix, iy, force=False, tri=None, **k: routed.append(tri))
+    _set_draw_mode(tab, "route")
+    _draw(tab, *_PENTA)
+    assert routed, "a five-corner shape was never routed"
+    assert len(routed[0]) >= 3, "the router still needs a usable proxy"
+
+
+def test_drawing_a_keep_shape_etches_around_it_with_no_electrodes(tab):
+    """The large-film case: outline what to KEEP, everything around it etches, and no
+    electrodes are involved at all."""
+    _set_draw_mode(tab, "keep")
+    _draw(tab, *_PENTA)
+    assert len(tab._devices) == 1
+    res = tab._devices[0]["res"]
+    assert len(res.channel) == 1, "the drawn outline is the material to keep"
+    assert np.allclose(res.channel[0], np.asarray(_PENTA, float)), \
+        "the EXACT polygon must survive -- hulling it would lose the shape"
+    assert res.exposure, "something has to say what gets etched around it"
+    assert not res.contacts and not res.leads, "an etch-only shape has no metal"
+    # and it exports on the etch/exposure layers with the rest
+    geom = tab._device_geom(res)
+    assert geom["channel"] and geom["exposure"] and not geom["leads"]
+
+
+def test_drawing_a_remove_shape_becomes_the_etch_region(tab):
+    _set_draw_mode(tab, "remove")
+    _draw(tab, *_PENTA)
+    res = tab._devices[0]["res"]
+    assert len(res.etch) == 1 and not res.channel
+    assert np.allclose(res.etch[0], np.asarray(_PENTA, float))
+    assert not res.contacts and not res.leads
+
+
+def test_a_concave_drawn_keep_shape_is_not_hulled(tab):
+    """Shaping a film means concave outlines have to survive verbatim; only the ROUTE
+    mode hulls, because the router's containment test is per-edge convex."""
+    concave = ((0.0, 0.0), (120.0, 0.0), (120.0, 120.0), (60.0, 40.0), (0.0, 120.0))
+    _set_draw_mode(tab, "keep")
+    _draw(tab, *concave)
+    assert np.allclose(tab._devices[0]["res"].channel[0],
+                       np.asarray(concave, float))
 
 
 def test_the_draw_overlay_is_not_counted_as_device_metal(tab, cockpit):

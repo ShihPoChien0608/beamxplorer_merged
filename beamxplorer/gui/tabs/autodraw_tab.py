@@ -107,12 +107,14 @@ def _try_import_autodraw():
         from beamxplorer.electrodes import smartselect
         from beamxplorer.electrodes import scan
         from beamxplorer.electrodes import census
+        from beamxplorer.electrodes import hallbar
         from beamxplorer.electrodes.geometry import offset_polyline
     except Exception:
         return None
     mods = {"np": np, "Image": Image, "ad": ad, "project": project,
             "offset_polyline": offset_polyline, "gdsexport": gdsexport,
             "smartselect": smartselect, "scan": scan, "census": census,
+            "hallbar": hallbar,
             "pipeline": pipeline, "pads": pads, "gen": gen, "io": io,
             # NOTE: no raw "detect_contact_pads" entry on purpose. Its min-area
             # gate is RELATIVE to the array handed to it, so calling it on a
@@ -531,6 +533,7 @@ class AutoDrawTab(Tab):
         c.bind("<ButtonPress-1>", self._on_press)
         c.bind("<B1-Motion>", self._on_motion)
         c.bind("<ButtonRelease-1>", self._on_release)
+        c.bind("<Double-Button-1>", self._finish_draw_key, add="+")   # close a drawn shape
         c.bind("<ButtonPress-2>", self._on_press_mid)
         c.bind("<B2-Motion>", self._on_motion)
         c.bind("<ButtonRelease-2>", self._on_release)
@@ -611,13 +614,20 @@ class AutoDrawTab(Tab):
         return [
             ("g", "G", "generate the picked target"),
             ("f", "F", "fit the view"),
+            ("Return", "Enter", "close the drawn shape"),
             ("Escape", "Esc", "cancel drawing / measuring"),
         ]
 
     def _key_action(self, key):
         return {"g": self._reroute,
                 "f": self._fit_and_repaint,
+                "Return": self._finish_draw_key,
                 "Escape": self._cancel_modes}.get(key)
+
+    def _finish_draw_key(self, _e=None):
+        """Enter / double-click. A no-op outside draw mode, so the key stays predictable."""
+        if self._draw:
+            self._finish_draw()
 
     def _fire_key(self, key):
         fn = self._key_action(key)
@@ -1593,9 +1603,22 @@ class AutoDrawTab(Tab):
         brow2b = ttk.Frame(body, style="Card.TFrame")
         brow2b.pack(anchor="w", pady=(T.PAD_S, 0))
         self._draw_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(brow2b, text="Draw triangle (3 clicks)",
+        ttk.Checkbutton(brow2b, text="Draw shape (N clicks, Enter closes)",
                         variable=self._draw_var, style="TCheckbutton",
                         command=self._toggle_draw).pack(side="left")
+        # What the drawn polygon BECOMES. Route keeps the historical behaviour (it is
+        # still a routed device); the other two make the drawing an etch authoring tool,
+        # which is how a large film is cut to a chosen outline with no electrodes at all.
+        brow2d = ttk.Frame(body, style="Card.TFrame")
+        brow2d.pack(anchor="w", pady=(T.PAD_S, 0))
+        brow2d.columnconfigure(0, minsize=110)
+        ttk.Label(brow2d, text="Drawing makes", style="Secondary.TLabel"
+                  ).grid(row=0, column=0, sticky="w")
+        self._draw_mode_label = tk.StringVar(value=self._DRAW_MODES[0][0])
+        ttk.Combobox(brow2d, textvariable=self._draw_mode_label, width=22,
+                     state="readonly",
+                     values=[lbl for lbl, _ in self._DRAW_MODES]
+                     ).grid(row=0, column=1, sticky="w")
         # Two-step generation is the default (see the two-step block): the click
         # fits a target, Generate routes it. This is the way back to routing on
         # the click for anyone whose flakes the detector gets right first time.
@@ -1653,8 +1676,12 @@ class AutoDrawTab(Tab):
                     "length, type it in µm, Set scale. Esc leaves the mode.")
             colour = T.AMBER
         elif self._draw:
-            note = (f"Drawing a triangle: click corner {len(self._draw_pts) + 1}"
-                    " of 3. Esc cancels.")
+            _n = len(self._draw_pts)
+            _made = {"route": "a routed device", "keep": "a keep shape (everything "
+                     "around it etches)", "remove": "an etch region"}[self._draw_mode()]
+            note = (f"Drawing {_made}: {_n} corner{'s' if _n != 1 else ''} placed. "
+                    + ("Enter or double-click closes it. " if _n >= 3
+                       else f"Click at least {3 - _n} more. ") + "Esc cancels.")
             colour = T.AMBER
         elif self._img is None:
             note = "Step 1 of 3 — grab or open a frame."
@@ -3503,30 +3530,105 @@ class AutoDrawTab(Tab):
         self._toggle_draw()
         self._set_status("Draw cancelled", T.MUTED)
 
+    #: (label, code) for what a drawn polygon becomes. ``route`` is the historical
+    #: behaviour; the etch modes make Draw an authoring tool for shaping bare film.
+    _DRAW_MODES = [
+        ("Route (electrodes)", "route"),
+        ("Keep (etch around it)", "keep"),
+        ("Remove (etch it away)", "remove"),
+    ]
+
+    def _draw_mode(self) -> str:
+        lbl = self._draw_mode_label.get()
+        for text, code in self._DRAW_MODES:
+            if text == lbl:
+                return code
+        return "route"
+
     def _draw_add_point(self, ix, iy):
-        """Place one corner; the third finishes the triangle and routes it."""
+        """Place one corner. The shape closes on Enter, a double-click, or a click back
+        on the FIRST corner -- so a polygon can have any number of vertices, not the
+        three the triangle-only picker used to demand."""
+        pts = self._draw_pts
+        if len(pts) >= 3:
+            # clicking the first corner again closes the ring (the usual polygon idiom)
+            fx, fy = pts[0]
+            if abs(fx - ix) <= self._pick_r(10.0) and abs(fy - iy) <= self._pick_r(10.0):
+                self._finish_draw()
+                return
+        pts.append((float(ix), float(iy)))
+        self._repaint()
+        self._update_gate()
+        n = len(pts)
+        self._set_status(
+            f"Draw: {n} corner{'s' if n != 1 else ''} — click more, Enter closes"
+            if n >= 3 else
+            f"Draw: {n} of at least 3 corners (Esc cancels)", T.AMBER)
+
+    def _finish_draw(self):
+        """Close the drawn polygon and turn it into whatever the mode says."""
         np = self._mods["np"]
-        self._draw_pts.append((float(ix), float(iy)))
-        if len(self._draw_pts) < 3:
-            self._repaint()
-            self._update_gate()
-            self._set_status(
-                f"Draw: click corner {len(self._draw_pts) + 1} of 3 "
-                "(Esc cancels)", T.AMBER)
+        pts = list(self._draw_pts)
+        if len(pts) < 3:
+            self._set_status("Draw: a shape needs at least 3 corners", T.AMBER)
             return
-        v = np.asarray(self._draw_pts[:3], float)
+        v = np.asarray(pts, float)
         if _poly_area(v) < _MIN_DRAW_AREA_PX:
-            # Three corners in a line are not a flake. Refuse rather than hand
-            # the router a proxy with no interior to anchor contacts in.
+            # Collinear corners are not a shape. Refuse rather than hand the router a
+            # proxy with no interior, or the mask an empty region.
             self._draw_pts = []
             self._repaint()
             self._update_gate()
-            self._set_status("Those 3 corners are in a line — click corners "
-                             "with some area between them", T.AMBER)
+            self._set_status("Those corners are in a line — click corners with some "
+                             "area between them", T.AMBER)
             return
+        mode = self._draw_mode()
         self._draw_var.set(False)
         self._toggle_draw()                 # leave the mode, clear the preview
-        self._manual_route(v)
+        if mode == "route":
+            # The router needs a CONVEX proxy (its containment test is per-edge), so a
+            # hand-drawn concave outline is hulled for routing. The etch modes below keep
+            # the exact polygon -- that is the whole point of drawing one.
+            hull = self._mods["hallbar"].convex_proxy(v, max_verts=8) \
+                if "hallbar" in self._mods else None
+            self._manual_route(np.asarray(hull if hull is not None else v, float))
+        else:
+            self._add_etch_shape(v, keep=(mode == "keep"))
+
+    def _etch_margin_px(self) -> float:
+        """The margin the exposure box holds around a drawn keep shape, in px."""
+        um = self._opt_float(self._etch_margin)
+        return float((um if um is not None else 12.5) * self._ppu())
+
+    def _add_etch_shape(self, poly, *, keep: bool):
+        """Turn a drawn polygon into an ETCH-ONLY device: mask geometry, no electrodes.
+
+        ``keep`` -> the polygon is the material to PRESERVE and the surrounding box is
+        exposed, so a large film is cut down to exactly this outline. Otherwise the
+        polygon IS the region to etch away. Either way it is a normal device in the list:
+        it draws on the etch/exposure layers, exports through ``_device_geom`` with the
+        rest, and can be cleared like any other -- there is no second kind of object."""
+        np = self._mods["np"]
+        poly = np.asarray(poly, float)
+        exposure = []
+        if keep:
+            m = self._etch_margin_px()
+            x0, y0 = poly.min(0) - m
+            x1, y1 = poly.max(0) + m
+            exposure = [np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], float)]
+        res = SimpleNamespace(
+            ok=True, pads=[], triangle=None, outline=poly, polys=[],
+            channel=([poly] if keep else []), etch=([] if keep else [poly]),
+            exposure=exposure, contacts=[], leads=[], padrects=[], detected=[], msg="")
+        self._devices.append({"res": res, "obst": [], "padc": [], "edited": True,
+                              "eparams": {}, "forced": False,
+                              "epattern": ("etch_keep" if keep else "etch_remove")})
+        self._design_polys_px = self._all_design_polys()
+        self._repaint()
+        self._update_gate()
+        self._set_status(
+            f"Added a {'keep shape (everything around it etches)' if keep else 'etch region'}"
+            f" from {len(poly)} corners", T.GREEN)
 
     def _manual_route(self, v):
         """Route the operator's own triangle, at its centroid.
@@ -3554,10 +3656,15 @@ class AutoDrawTab(Tab):
         cw, _ch = self._canvas_size()
         self.canvas.create_rectangle(0, 0, cw, 22, fill=self._DRAW_HI,
                                      outline="", tags="drawui")
+        _mode_word = {"route": "ROUTE", "keep": "KEEP (etch around)",
+                      "remove": "REMOVE (etch away)"}[self._draw_mode()]
+        _n = len(self._draw_pts)
         self.canvas.create_text(
             8, 4, anchor="nw", fill="#000000", font=T.font("mono", T.FS_SM),
-            text=f"DRAW TRIANGLE — click corner {len(self._draw_pts) + 1} of 3 "
-                 "· Esc cancels", tags="drawui")
+            text=(f"DRAW -> {_mode_word} — {_n} corner{'s' if _n != 1 else ''}"
+                  + ("  · Enter / double-click closes" if _n >= 3
+                     else f"  · click {3 - _n} more")
+                  + "  · Esc cancels"), tags="drawui")
         for (ix, iy) in self._draw_pts:
             px, py = t(ix, iy)
             self.canvas.create_line(px - 6, py, px + 6, py, fill=self._DRAW_HI,
@@ -3570,6 +3677,11 @@ class AutoDrawTab(Tab):
                 pts += list(t(ix, iy))
             self.canvas.create_line(*pts, fill=self._DRAW_HI, width=1,
                                     tags="drawui")
+            if len(self._draw_pts) >= 3:        # show the ring it would close to
+                self.canvas.create_line(*(list(t(*self._draw_pts[-1]))
+                                          + list(t(*self._draw_pts[0]))),
+                                        fill=self._DRAW_HI, width=1, dash=(4, 3),
+                                        tags="drawui")
 
     def _draw_measure(self):
         """The scale line: a banner, the line, a square handle per endpoint, and
