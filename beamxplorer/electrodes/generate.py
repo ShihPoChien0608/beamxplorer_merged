@@ -949,6 +949,60 @@ def _assign_candidates(anchors, cand_us, cand_pts, n):
             emit([order[start + k] for k in range(n)])
     return out
 
+def _split_two_sided(anchors, near_us, near_pts, far_us, far_pts):
+    """Assign each of the N ordered contacts to the NEAR side (its lead leaves the edge) or
+    the FAR side (its lead leaves the far end of the SAME contact stripe, out the opposite
+    side of the flake), then match each side monotonically to a pad on that side.
+
+    Returns ``(near_map, far_map)`` -- each ``{anchor_index: local_pad_index}`` into the
+    respective pad list -- or ``None`` if the pads cannot seat all N. Non-crossing by
+    construction: the two sides are on opposite faces of the flake, so their leads cannot
+    cross each other; and each side's match is order-preserving (:func:`_assign_monotonic`
+    on an ordered subsequence of the anchors), so a side's own leads cannot cross.
+
+    Each contact prefers the side whose nearest pad is closer; the strongest preferences are
+    seated first, so a contact with a clear side wins its pad before an indifferent one takes
+    it. A pad lies strictly on one side of the edge, so the two pad sets are disjoint and the
+    chosen pads are distinct."""
+    n = len(anchors)
+
+    def _nearest_d(a, pts):
+        if not len(pts):
+            return np.inf
+        return float(min(np.hypot(*(np.asarray(p, float) - a)) for p in pts))
+
+    prefs = [(i, _nearest_d(anchors[i], near_pts), _nearest_d(anchors[i], far_pts))
+             for i in range(n)]
+    cap_near, cap_far = len(near_pts), len(far_pts)
+    if cap_near + cap_far < n:
+        return None
+    side = {}
+    nn = nf = 0
+    for i, dn, df in sorted(prefs, key=lambda t: -abs(t[1] - t[2])):
+        want_near = dn <= df
+        if want_near and nn < cap_near:
+            side[i] = 0; nn += 1
+        elif (not want_near) and nf < cap_far:
+            side[i] = 1; nf += 1
+        elif nn < cap_near:                          # preferred side full -> take the other
+            side[i] = 0; nn += 1
+        elif nf < cap_far:
+            side[i] = 1; nf += 1
+        else:
+            return None
+    near_terms = [i for i in range(n) if side[i] == 0]
+    far_terms = [i for i in range(n) if side[i] == 1]
+    near_pick = _assign_monotonic([anchors[i] for i in near_terms], near_us, near_pts) \
+        if near_terms else []
+    far_pick = _assign_monotonic([anchors[i] for i in far_terms], far_us, far_pts) \
+        if far_terms else []
+    if (near_terms and near_pick is None) or (far_terms and far_pick is None):
+        return None
+    near_map = {near_terms[k]: near_pick[k] for k in range(len(near_terms))}
+    far_map = {far_terms[k]: far_pick[k] for k in range(len(far_terms))}
+    return near_map, far_map
+
+
 def _gen_fetn(v, pads, wire_px, gap_px, overhang_px, wide_mult, obstacles=None,
              device_pads=None, bridge_check=None, deadline=None, n_terminals=2,
              rot_deg=0.0, etch_bridges=True, hall_pairs=None, channel_w=0.0,
@@ -968,17 +1022,29 @@ def _gen_fetn(v, pads, wire_px, gap_px, overhang_px, wide_mult, obstacles=None,
     fail = lambda m: {"contacts": [], "leads": [], "pads": [], "used": [], "etch": [],
                       "channel": [], "msg": m}
 
-    edge_opts = []                                 # edges with >= n outward pads
+    edge_opts = []                                 # edges with >= n pads on ONE side
+    edge_far = {}                                   # ei -> far-side pads (opposite the edge)
+    two_ok = False                                  # any edge reaches n using BOTH sides?
     for ei, e in enumerate(edges):
-        out = sorted(((j, float(np.hypot(*(np.asarray(pads[j].center) - e["mid"]))))
-                      for j in range(len(pads))
-                      if np.dot(np.asarray(pads[j].center) - e["mid"], e["normal"]) > 0),
-                     key=lambda t: t[1])
-        if len(out) >= n:
-            edge_opts.append((sum(d for _, d in out[:n]), ei, [j for j, _ in out]))
+        mid = np.asarray(e["mid"], float)
+        def _side(sgn):
+            return sorted(((j, float(np.hypot(*(np.asarray(pads[j].center) - mid))))
+                           for j in range(len(pads))
+                           if sgn * np.dot(np.asarray(pads[j].center) - mid, e["normal"]) > 0),
+                          key=lambda t: t[1])
+        near = _side(1.0); far = _side(-1.0)
+        edge_far[ei] = [j for j, _ in far]
+        if len(near) >= n:
+            edge_opts.append((sum(d for _, d in near[:n]), ei, [j for j, _ in near]))
+        elif len(near) + len(far) >= n:
+            # Not enough on one side, but the contacts already cross the flake, so leads can
+            # leave the far end too (task 1). Keep the edge for the two-sided escalation with
+            # whatever near pads it has (may be empty).
+            edge_opts.append((sum(d for _, d in near) + 1e6, ei, [j for j, _ in near]))
+            two_ok = True
     if not edge_opts:
-        return fail(f"no edge has {n} pads outward (need {n})")
-    edge_opts.sort(key=lambda t: t[0])
+        return fail(f"no edge has {n} pads reachable (need {n}, either side)")
+    edge_opts.sort(key=lambda t: t[0])             # true one-side edges first (cost < 1e6)
     last = f"could not route {n} parallel leads without overlap"
     fallback = [None]                              # nearest bridging route -> etch if none clean
     margin = wire_w + G / 2.0
@@ -1047,11 +1113,15 @@ def _gen_fetn(v, pads, wire_px, gap_px, overhang_px, wide_mult, obstacles=None,
                 pitches.append(p)
         if max_pitch > pitches[-1] * 1.05:
             pitches.append(max_pitch)              # the widest the edge allows
+        far_pads = edge_far.get(ei, [])
         ctxs.append(dict(
             e=e, par_out=par_out, par_in=par_in, out_pads=out_pads, pitches=pitches,
             uC=float(np.dot(cen - e["v1"], e["dir"])),
             cand_us=[float(np.dot(np.asarray(pads[j].center) - e["v1"], e["dir"])) for j in out_pads],
-            cand_pts=[np.asarray(pads[j].center, float) for j in out_pads]))
+            cand_pts=[np.asarray(pads[j].center, float) for j in out_pads],
+            far_pads=far_pads,
+            far_us=[float(np.dot(np.asarray(pads[j].center) - e["v1"], e["dir"])) for j in far_pads],
+            far_pts=[np.asarray(pads[j].center, float) for j in far_pads]))
     if not ctxs:
         return fail(last)
 
@@ -1082,13 +1152,87 @@ def _gen_fetn(v, pads, wire_px, gap_px, overhang_px, wide_mult, obstacles=None,
             last = msg
         return None
 
+    def _try_two_sided(anchors, near_map, far_map, near_g, far_g, e, par_out, par_in, span):
+        """Route the N contacts with each lead leaving whichever SIDE of the flake its pad is
+        on (task 1). ``near_map`` / ``far_map`` are ``{anchor_index: local pad index}`` into
+        ``near_g`` / ``far_g`` (global pad indices). A near lead leaves the edge end of the
+        contact stripe (``a``, ``par_out``); a far lead leaves the OTHER end (``a + stub*par_in``,
+        ``par_in``) -- metal that already exists, since the contact crosses the whole flake."""
+        stub = span + max(2 * W, 0.15 * span)
+        contacts = [offset_polyline(np.vstack([a + stub * par_in, a]), wire_w) for a in anchors]
+        specs, used = [], []
+        for i, a in enumerate(anchors):
+            if i in near_map:
+                j = near_g[near_map[i]]
+                specs.append({"anchor": a, "outDir": par_out, "pad": pads[j]})
+            else:
+                j = far_g[far_map[i]]
+                specs.append({"anchor": a + stub * par_in, "outDir": par_in, "pad": pads[j]})
+            used.append(j)
+        if device_pads and not force:
+            tol = 0.5 * max(pads[used[0]].bbox[2], pads[used[0]].bbox[3])
+            uc_c = [tuple(pads[j].center) for j in used]
+            if any(_count_shared(uc_c, dev, tol) >= 2 for dev in device_pads):
+                return None, "would parallel-connect another device (shares 2+ pads)"
+        pad_rects = [_inflate(pads[j].bbox, overhang_px) for j in used]
+        extra = [[_rect_poly(pr)] for pr in pad_rects]
+        other_pad_obs = [_rect_poly(pads[k].bbox)
+                         for k in range(len(pads)) if k not in used]
+        routes, wide_half, msg = _route_n(specs, wire_w, wide_mult=wide_mult, extra=extra,
+                                          obstacles=(list(obstacles or []) + other_pad_obs),
+                                          clearance=max(wire_w, G), min_clearance=min_clearance,
+                                          deadline=deadline, direct=True, force=force)
+        if msg:
+            return None, msg
+        leads = _taper_leads(routes, wire_w, wide_half)
+        etch = bridge_check(leads) if bridge_check else []
+        result = {"contacts": contacts, "leads": leads, "pads": pad_rects, "used": used,
+                  "etch": etch, "channel": [],
+                  "required_width": _parallel_required_width(n, W, G), "msg": ""}
+        if not etch:
+            return result, ""
+        if not etch_bridges:
+            return None, "stray material bridges parallel leads"
+        if fallback[0] is None:
+            fallback[0] = result
+        return None, "stray material bridges parallel leads"
+
+    def _attempt_two_sided(ctx, sp_eff):
+        """Task 1: let leads leave BOTH sides of the flake so pads on either side are usable
+        -- the case an 8-pad-around layout needs, where one-side routing strands half of them.
+        Runs only as an escalation, so a device that routed one-sided is unchanged."""
+        nonlocal last
+        e = ctx["e"]
+        us = [ctx["uC"] + (i - (n - 1) / 2.0) * sp_eff for i in range(n)]
+        if min(us) < margin or max(us) > e["length"] - margin:
+            return None
+        anchors = [e["v1"] + u * e["dir"] for u in us]
+        span = max(max(float(np.dot(vv - a, ctx["par_in"])) for vv in v) for a in anchors)
+        if not _contacts_cross(v, anchors, ctx["par_in"], W, span):
+            return None
+        split = _split_two_sided(anchors, ctx["cand_us"], ctx["cand_pts"],
+                                 ctx["far_us"], ctx["far_pts"])
+        if split is None:
+            last = f"not enough pads on either side for {n} contacts"; return None
+        near_map, far_map = split
+        result, msg = _try_two_sided(anchors, near_map, far_map, ctx["out_pads"],
+                                     ctx["far_pads"], e, ctx["par_out"], ctx["par_in"], span)
+        if result is not None:
+            return result
+        last = msg
+        return None
+
     # Phase 1 (CHEAP, fast path == the old behaviour): every edge's base pitch + the
     # min-length assignment. Kept as a separate first pass so a flake solvable by ANY edge's
     # cheap plan is solved before we spend the (bounded) time budget escalating a hopeless
     # edge -- otherwise fully escalating edge 0 could exhaust a deadline before reaching the
     # edge that routes.
     for ctx in ctxs:
-        if deadline is not None and time.time() > deadline:
+        if deadline is not None and time.time() > deadline and not force:
+            # Under Force, do NOT bail on the deadline here: the cheap attempt below reaches
+            # _route_n's force fallback, which builds each lead directly (no search) and is the
+            # whole point of Force. Bailing here was a second copy of the task-3 bug -- Force
+            # skipped in exactly the crowded/slow layouts it exists for.
             return fail("generation timed out")
         r = _attempt(ctx, ctx["pitches"][0], range(0, 1))
         if r is not None:
@@ -1102,6 +1246,20 @@ def _gen_fetn(v, pads, wire_px, gap_px, overhang_px, wide_mult, obstacles=None,
             if deadline is not None and time.time() > deadline:
                 break
             r = _attempt(ctx, sp_eff, range(1, 99) if idx == 0 else range(0, 99))
+            if r is not None:
+                return r
+    # Phase 3 (OPPOSITE SIDE): one side could not seat all N leads. Let each lead leave the
+    # side its pad is on -- the contacts already cross the whole flake, so the far end is
+    # metal that exists. Runs last, so every one-sided device above is untouched; reached
+    # both when only a split layout qualified (``two_ok``) and when a one-sided layout simply
+    # would not route.
+    for ctx in ctxs:
+        if deadline is not None and time.time() > deadline:
+            break
+        for sp_eff in ctx["pitches"]:
+            if deadline is not None and time.time() > deadline:
+                break
+            r = _attempt_two_sided(ctx, sp_eff)
             if r is not None:
                 return r
     if fallback[0] is not None:

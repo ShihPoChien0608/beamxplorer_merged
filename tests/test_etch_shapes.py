@@ -298,6 +298,56 @@ def test_force_still_routes_when_the_search_merely_fails():
     assert len(forced["leads"]) == 6, forced["msg"]
 
 
+# -------------------------------- task 1: route FET leads out BOTH sides of the flake
+
+def _ring_pads(n=8, r=320.0):
+    """N pads evenly around the flake centroid -- the real 8-pad-around layout."""
+    cen = TRI.mean(0)
+    return [mkpad(*(cen + r * np.array([np.cos(t), np.sin(t)])), 45.0)
+            for t in np.linspace(0, 2 * np.pi, n, endpoint=False)]
+
+
+def _used_centers(d):
+    """Centres of the pads the device actually connected to (the 'detected' bboxes)."""
+    return [np.array([x + w / 2.0, y + h / 2.0]) for (x, y, w, h) in d["detected"]]
+
+
+def test_fetn_uses_pads_on_both_sides_of_the_flake():
+    """With pads all around, no single edge has 6 outward -- one-side routing would strand
+    half of them and refuse. The contacts already cross the flake, so leads leave whichever
+    side their pad is on, and all 6 route to pads on BOTH sides."""
+    d = G.generate_electrode_polys(Src(), TRI, pattern="fetn", n_terminals=6,
+                                   pads=_ring_pads(8), **KW)
+    assert len(d["leads"]) == 6, d["msg"]
+    cen = TRI.mean(0)
+    ys = [c[1] for c in _used_centers(d)]
+    assert any(y < cen[1] for y in ys) and any(y > cen[1] for y in ys), \
+        "leads must reach pads on both sides of the flake, not just one"
+
+
+def test_one_sided_fetn_is_unchanged():
+    """The two-sided path is escalation only: a layout with N pads cleanly on one side still
+    routes one-sided, every lead leaving the near face."""
+    oneside = [mkpad(50 + i * 70, -260, 40.0) for i in range(4)]
+    d = G.generate_electrode_polys(Src(), TRI, pattern="fetn", n_terminals=4,
+                                   pads=oneside, **KW)
+    assert len(d["leads"]) == 4, d["msg"]
+    cen = TRI.mean(0)
+    assert all(c[1] < cen[1] for c in _used_centers(d)), "all pads on the one near side"
+
+
+def test_two_sided_split_helper_seats_all_and_stays_disjoint():
+    a = [G.np.array([x, 0.0]) for x in (0., 40., 80., 120.)]
+    near_pts = [G.np.array([20., -100.]), G.np.array([100., -100.])]
+    far_pts = [G.np.array([20., 300.]), G.np.array([100., 300.])]
+    near_us = [p[0] for p in near_pts]; far_us = [p[0] for p in far_pts]
+    res = G._split_two_sided(a, near_us, near_pts, far_us, far_pts)
+    assert res is not None
+    near_map, far_map = res
+    assert len(near_map) + len(far_map) == 4        # all four seated
+    assert set(near_map) & set(far_map) == set()    # a contact is on exactly one side
+
+
 # ----------------------- task C: inscribe inside the flake's convex hull, not a triangle
 
 def test_convex_proxy_simplifies_the_hull_and_stays_convex():
