@@ -48,6 +48,19 @@ pip install -e ".[dl-fastsam]"   # Ultralytics FastSAM
 
 `run.bat` self-bootstraps the `.venv` and installs `.[autodraw]` on first launch.
 
+## Quick start (double-click, no command line)
+
+For a general user who just wants to run the software:
+
+1. Double-click **`install_desktop_shortcut.bat`** once — it puts a **BeamXplorer**
+   icon (and a *BeamXplorer (simulator)* icon) on your Desktop.
+2. Double-click the **BeamXplorer** icon to launch the cockpit connected to the rig
+   at `127.0.0.1:5760`. Use *BeamXplorer (simulator)* to run offline with no rig.
+
+`start_gui.bat` / `start_gui_sim.bat` are the launchers the icons point at; you can
+double-click them directly too. Both just call `run.bat` (below), so they share its
+one-time setup and interpreter search — there is nothing extra to install.
+
 ## Launch (Windows)
 
 ```bat
