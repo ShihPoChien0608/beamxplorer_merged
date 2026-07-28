@@ -775,15 +775,16 @@ def _gen_fet2(v, pads, wire_px, gap_px, overhang_px, wide_mult, obstacles=None,
         for ia in range(len(out)):
             for ib in range(ia + 1, len(out)):
                 cands.append((out[ia][1] + out[ib][1], ei, out[ia][0], out[ib][0]))
-    if not cands:
-        return fail("no edge has 2 pads outward (need 2)")
+    # NB no early failure when ``cands`` is empty: the two-sided pass below can still route a
+    # pair split across the two faces (task 1). The near-pair loop simply runs zero times.
     cands.sort(key=lambda c: c[0])
-    last = "could not route 2 leads to any pad pair without overlap"
+    last = ("no edge has 2 pads on one side" if not cands
+            else "could not route 2 leads to any pad pair without overlap")
     fallback = None                                # nearest bridging route -> etch if no
     #                                                clean pair exists (etch is a fallback)
     import time
     for _, ei, pa, pb in cands:
-        if deadline is not None and time.time() > deadline:
+        if deadline is not None and time.time() > deadline and not force:
             return fail("generation timed out")
         if device_pads and not force:              # at most 1 pad shared with a device
             tol = 0.5 * max(pads[pa].bbox[2], pads[pa].bbox[3])
@@ -843,6 +844,83 @@ def _gen_fet2(v, pads, wire_px, gap_px, overhang_px, wide_mult, obstacles=None,
             last = "stray material bridges the leads (parallel)"; continue
         if fallback is None:
             fallback = result                      # etch this short only if no clean pair
+
+    # OPPOSITE SIDE (task 1): no clean pair with BOTH pads on one edge's near side. The two
+    # contacts already cross the flake, so a lead can leave the far end too -- let each of the
+    # two terminals take a pad on EITHER face. This is the fet2 twin of _gen_fetn's two-sided
+    # pass, and it lets a 2-terminal FET use pads on OPPOSITE sides. Runs only here, after the
+    # one-sided pairs above, so no device that routed before changes.
+    def _try_pair_2s(x0, x1, ga, gb, e, par_out, par_in, stub, contacts):
+        for used in ([ga, gb], [gb, ga]):          # which terminal takes which pad
+            if device_pads and not force:
+                tol = 0.5 * max(pads[used[0]].bbox[2], pads[used[0]].bbox[3])
+                pair_c = [tuple(pads[used[0]].center), tuple(pads[used[1]].center)]
+                if any(_count_shared(pair_c, dev, tol) >= 2 for dev in device_pads):
+                    continue
+            specs = []
+            for a, j in zip((x0, x1), used):
+                if np.dot(np.asarray(pads[j].center) - e["mid"], e["normal"]) > 0:
+                    specs.append({"anchor": a, "outDir": par_out, "pad": pads[j]})   # near end
+                else:
+                    specs.append({"anchor": a + stub * par_in, "outDir": par_in,
+                                  "pad": pads[j]})                                    # far end
+            pad_rects = [_inflate(pads[j].bbox, overhang_px) for j in used]
+            extra = [[_rect_poly(pr)] for pr in pad_rects]
+            other = [_rect_poly(pads[k].bbox) for k in range(len(pads)) if k not in used]
+            routes, wide_half, msg = _route_n(specs, wire_w, wide_mult=wide_mult, extra=extra,
+                                              obstacles=(list(obstacles or []) + other),
+                                              clearance=max(wire_w, G),
+                                              min_clearance=min_clearance,
+                                              deadline=deadline, force=force)
+            if msg:
+                continue
+            leads = _taper_leads(routes, wire_w, wide_half)
+            etch = bridge_check(leads) if bridge_check else []
+            result = {"contacts": contacts, "leads": leads, "pads": pad_rects, "used": used,
+                      "etch": etch, "required_width": _parallel_required_width(2, W, G),
+                      "msg": ""}
+            if not etch:
+                return result, None                # clean
+            if etch_bridges:
+                return None, result                # etch fallback candidate
+        return None, None
+
+    for ei, e in enumerate(edges):
+        if deadline is not None and time.time() > deadline and not force:
+            break
+        far_g = [j for j in range(len(pads))
+                 if np.dot(np.asarray(pads[j].center) - e["mid"], e["normal"]) < 0]
+        if not far_g:                              # no far pads -> nothing new for this edge
+            continue
+        par_out = _rotate(e["normal"], rot_deg); par_in = -par_out
+        uC = float(np.dot(cen - e["v1"], e["dir"]))
+        u_near = uC - sp / 2.0; u_far = uC + sp / 2.0; margin = wire_w + G / 2.0
+        if min(u_near, u_far) < margin or max(u_near, u_far) > e["length"] - margin:
+            continue
+        x0 = e["v1"] + u_near * e["dir"]; x1 = e["v1"] + u_far * e["dir"]
+        span = max(float(np.dot(vv - x0, par_in)) for vv in v)
+        if not _contacts_cross(v, [x0, x1], par_in, W, span):
+            continue
+        stub = span + max(2 * W, 0.15 * span)
+        contacts = [offset_polyline(np.vstack([x0 + stub * par_in, x0]), wire_w),
+                    offset_polyline(np.vstack([x1 + stub * par_in, x1]), wire_w)]
+        mid = np.asarray(e["mid"], float)
+        # every distinct pair with at least one FAR pad (near-near was tried above), nearest
+        pairs = sorted(
+            ((float(np.hypot(*(np.asarray(pads[a].center) - mid))
+                     + np.hypot(*(np.asarray(pads[b].center) - mid))), a, b)
+             for a in range(len(pads)) for b in range(a + 1, len(pads))
+             if (a in far_g) or (b in far_g)),
+            key=lambda t: t[0])
+        for _, ga, gb in pairs:
+            if deadline is not None and time.time() > deadline and not force:
+                break
+            clean, etchres = _try_pair_2s(x0, x1, ga, gb, e, par_out, par_in, stub, contacts)
+            if clean is not None:
+                return clean
+            if fallback is None and etchres is not None:
+                fallback = etchres
+
     if fallback is not None:                        #   turns up in a further pad pair
         return fallback
     return fail(last)

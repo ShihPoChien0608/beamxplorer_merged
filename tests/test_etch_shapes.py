@@ -336,6 +336,27 @@ def test_one_sided_fetn_is_unchanged():
     assert all(c[1] < cen[1] for c in _used_centers(d)), "all pads on the one near side"
 
 
+def test_fet2_uses_pads_on_opposite_faces():
+    """Two pads on OPPOSITE sides of the flake failed one-sided ('no edge has 2 pads
+    outward'). The two contacts cross the flake, so one lead leaves each face."""
+    cen = TRI.mean(0)
+    opp = [mkpad(cen[0], -240.0, 45.0), mkpad(cen[0], 700.0, 45.0)]
+    d = G.generate_electrode_polys(Src(), TRI, pattern="fet2", pads=opp, **KW)
+    assert len(d["leads"]) == 2, d["msg"]
+    ys = [c[1] for c in _used_centers(d)]
+    assert any(y < cen[1] for y in ys) and any(y > cen[1] for y in ys), \
+        "the two leads must reach pads on both faces of the flake"
+
+
+def test_one_sided_fet2_is_unchanged():
+    """A clean near pair still routes exactly as before, both leads on the one face."""
+    near = [mkpad(150.0, -240.0, 45.0), mkpad(330.0, -240.0, 45.0)]
+    d = G.generate_electrode_polys(Src(), TRI, pattern="fet2", pads=near, **KW)
+    assert len(d["leads"]) == 2, d["msg"]
+    cen = TRI.mean(0)
+    assert all(c[1] < cen[1] for c in _used_centers(d)), "both pads on the near side"
+
+
 def test_two_sided_split_helper_seats_all_and_stays_disjoint():
     a = [G.np.array([x, 0.0]) for x in (0., 40., 80., 120.)]
     near_pts = [G.np.array([20., -100.]), G.np.array([100., -100.])]
