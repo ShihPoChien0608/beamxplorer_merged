@@ -801,6 +801,23 @@ def test_the_exported_file_uses_the_reassigned_layer(tab, cockpit, monkeypatch,
     assert 6 not in layers, "the default lead layer should be gone"
 
 
+def test_pad_overlay_merges_onto_the_contact_layer(tab, cockpit, monkeypatch, tmp_path):
+    """The device metal is one single-metal lift-off deposition, so the pad landing rects
+    export on the SAME GDS layer as the contacts (7), not a separate pad layer (was 2)."""
+    app, root = cockpit
+    assert gx.LAYER_MAP["pad"]["layer"] == gx.LAYER_MAP["contact"]["layer"] == 7
+    out = tmp_path / "dev.gds"
+    _no_dialogs(tab, monkeypatch, out)
+    _place(tab, edited=False)
+    done = []
+    monkeypatch.setattr(tab, "_exported", lambda r: done.append(r))
+    tab._export_gds()
+    _pump(root, lambda: done, what="gds export")
+    layers = {rec[0] for rec in gx.read_gds(str(out))}
+    assert 7 in layers, f"contacts + pads must be on layer 7: {layers}"
+    assert 2 not in layers, f"the old separate pad layer 2 must be gone: {layers}"
+
+
 # ----------------------------------------------- alignment layer from the image
 
 def _bright_square_img(np, side=200, lo=40, hi=160):

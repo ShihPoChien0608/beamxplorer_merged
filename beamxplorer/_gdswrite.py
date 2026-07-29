@@ -15,11 +15,14 @@ import struct
 
 import numpy as np
 
-# Default GDS layer map — matches the reference `.gds` anatomy (contacts ~L7,
-# leads ~L6/9, ~150um pads ~L2/4). Each entry: gds layer/datatype + process + polarity.
+# Default GDS layer map. Each entry: gds layer/datatype + process + polarity.
+# The device metal is ONE single-metal lift-off deposition, so the pad landing rects
+# ride the SAME layer (7) as the contacts they extend -- one piece of metal on the mask,
+# not a separate step. (Was L2; merged into the contact layer.) Leads stay on L6.
+# Kept in sync with electrodes/gdsexport.py's copy.
 LAYER_MAP = {
     "material": dict(layer=1, datatype=0, process="reference", polarity="clear"),
-    "pad":      dict(layer=2, datatype=0, process="liftoff",   polarity="clear"),
+    "pad":      dict(layer=7, datatype=0, process="liftoff",   polarity="clear"),
     "lead":     dict(layer=6, datatype=0, process="liftoff",   polarity="clear"),
     "contact":  dict(layer=7, datatype=0, process="liftoff",   polarity="clear"),
     "etch":     dict(layer=10, datatype=0, process="etch",     polarity="dark"),
