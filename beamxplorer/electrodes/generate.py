@@ -20,8 +20,12 @@ regenerated copy -- do not overwrite it from auto_pattern, which has none of the
 * ``from . import census`` -- the vendored line was a top-level ``import census``, which reaches
   OUTSIDE this package to the upstream module (and silently no-ops here).
 
-Note ``recognize.py`` in the repo root carries its OWN, still-vendored copy of this generator;
-the two are independent and it does not have the features above.
+``recognize.py`` in the repo root is a FRONT-END over this module (image loading, diagnostics,
+autogen, GUI, CLI) and re-exports its names, so
+``recognize.generate_electrode_polys is generate.generate_electrode_polys``. It carried its own
+1294-line duplicate of this generator until 2026-07-16 -- which meant every engine fix had to be
+applied twice to take effect, and the GUI silently built older devices than the SDK. There is
+now exactly one copy: this one.
 """
 
 from __future__ import annotations

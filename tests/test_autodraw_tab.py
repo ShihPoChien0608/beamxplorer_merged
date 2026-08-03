@@ -870,6 +870,40 @@ def test_pad_array_generates_and_exports_on_the_contact_layer(tab, cockpit, monk
     assert 7 in layers, f"the pad array must export on the contact layer 7: {layers}"
 
 
+def test_pad_array_omit_centre_leaves_a_hole(tab):
+    """The 3x3-minus-centre ring: a device sits in the middle and the pads ring it."""
+    tab._img = np.zeros((400, 400), np.uint8)
+    tab._view = [0.0, 0.0, 400.0, 400.0]
+    tab._pa_rows.set("3"); tab._pa_cols.set("3")
+    tab._pa_skip_center.set(True)
+    tab._gen_padarray()
+    assert len(tab._pad_array) == 8
+    cens = [tuple(((p.min(0) + p.max(0)) / 2.0).round(3)) for p in tab._pad_array]
+    mid = tuple(np.round(np.mean(np.vstack(tab._pad_array), axis=0), 3))
+    assert mid not in cens, "the centre cell must be empty"
+    tab._pa_skip_center.set(False)       # the tab fixture is shared -- leave it as found
+
+
+def test_pad_array_omit_centre_on_an_even_grid_refuses_and_keeps_the_old_array(tab, monkeypatch):
+    """A 4x4 has no centre cell. The tab must report it, not silently pick one of the four
+    middle pads -- and must not wipe the array the operator already has."""
+    tab._img = np.zeros((400, 400), np.uint8)
+    tab._view = [0.0, 0.0, 400.0, 400.0]
+    tab._pa_rows.set("3"); tab._pa_cols.set("3")
+    tab._pa_skip_center.set(False)
+    tab._gen_padarray()
+    before = list(tab._pad_array)
+    assert len(before) == 9
+
+    said = []
+    monkeypatch.setattr(tab, "_set_status", lambda text, color=None: said.append(text))
+    tab._pa_rows.set("4"); tab._pa_cols.set("4")
+    tab._pa_skip_center.set(True)
+    tab._gen_padarray()
+    assert len(tab._pad_array) == len(before)            # unchanged, not a wrong 15/16
+    assert said and "centre" in said[-1].lower()
+
+
 def test_clear_pad_array_empties_it(tab):
     tab._img = np.zeros((400, 400), np.uint8)
     tab._view = [0.0, 0.0, 400.0, 400.0]

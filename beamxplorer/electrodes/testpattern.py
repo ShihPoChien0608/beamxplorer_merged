@@ -402,7 +402,7 @@ def align_cross(cx, cy, *, size=60.0, width=5.0):
 
 
 def pad_array(rows, cols, *, pad=150.0, gap=100.0, pitch=None, origin=(0.0, 0.0),
-              centered=False):
+              centered=False, skip=None, skip_center=False):
     """A rectangular grid of square contact pads -- the pre-patterned pad grid that devices
     route to.
 
@@ -412,11 +412,40 @@ def pad_array(rows, cols, *, pad=150.0, gap=100.0, pitch=None, origin=(0.0, 0.0)
     the grid's CENTRE when ``centered`` is True. Units are the caller's -- um for a GDS write,
     px for a canvas overlay -- since the function only adds and multiplies them.
 
+    ``skip`` OMITS cells, leaving a hole in the lattice -- the surviving pads keep the exact
+    positions they had, so a hole never re-flows the grid. It takes ``(row, col)`` pairs,
+    **0-based** like every other index in this engine (``[x, y] == [col, row]``), and Python
+    negative indexing works (``(-1, -1)`` is the top-right cell). ``skip_center=True`` is the
+    common case spelled out: a device sits in the middle of the array and the pads ring it, ::
+
+        (0,0) (0,1) (0,2)
+        (1,0)   .   (1,2)      pad_array(3, 3, skip_center=True)  -> 8 pads
+        (2,0) (2,1) (2,2)
+
+    A cell named twice, or by both ``skip`` and ``skip_center``, is simply omitted once.
+
+    Both raise ``ValueError`` rather than quietly doing nothing, because a skip that misses is
+    invisible until the mask is written: an out-of-range ``(row, col)``, and ``skip_center`` on
+    a grid with an even side -- a 4x4 has no centre cell, and silently picking one of the four
+    middle pads would put metal where the operator asked for a hole.
+
     Returns a list of ``Nx2`` square polygons in row-major order (row 0 first), ``rows*cols``
-    of them."""
+    minus the omitted cells."""
     rows = int(rows); cols = int(cols)
     if rows < 1 or cols < 1:
         return []
+    drop = set()
+    for rc in (skip or ()):
+        r, c = int(rc[0]), int(rc[1])
+        if not (-rows <= r < rows) or not (-cols <= c < cols):
+            raise ValueError("skip cell (%d, %d) is outside a %dx%d array"
+                             % (rc[0], rc[1], rows, cols))
+        drop.add((r % rows, c % cols))
+    if skip_center:
+        if rows % 2 == 0 or cols % 2 == 0:
+            raise ValueError("skip_center needs an odd row and column count; %dx%d has no "
+                             "single centre cell" % (rows, cols))
+        drop.add((rows // 2, cols // 2))
     pad = float(pad)
     p = float(pitch) if pitch is not None else pad + float(gap)
     ox, oy = float(origin[0]), float(origin[1])
@@ -424,7 +453,7 @@ def pad_array(rows, cols, *, pad=150.0, gap=100.0, pitch=None, origin=(0.0, 0.0)
         ox -= ((cols - 1) * p + pad) / 2.0
         oy -= ((rows - 1) * p + pad) / 2.0
     return [_rect(ox + c * p, oy + r * p, pad, pad)
-            for r in range(rows) for c in range(cols)]
+            for r in range(rows) for c in range(cols) if (r, c) not in drop]
 
 
 def _stack(sections, *, header_h=26.0, gap=110.0):

@@ -982,6 +982,12 @@ class AutoDrawTab(Tab):
         self._pa_pad.pack(fill="x")
         self._pa_gap = W.LabeledField(sec.body, "Gap", unit="µm", width=8, initial="100")
         self._pa_gap.pack(fill="x")
+        # Ring of pads around a device sitting in the middle. Needs odd rows AND columns --
+        # the engine refuses an even side rather than pick one of the four middle cells.
+        self._pa_skip_center = tk.BooleanVar(value=False)
+        ttk.Checkbutton(sec.body, text="Omit centre pad (odd rows/cols)",
+                        variable=self._pa_skip_center,
+                        style="TCheckbutton").pack(anchor="w", pady=(T.PAD_S, 0))
         brow = ttk.Frame(sec.body, style="Card.TFrame")
         brow.pack(fill="x", pady=(T.PAD_S, 0))
         ttk.Button(brow, text="Generate array", style="Accent.TButton",
@@ -1019,12 +1025,18 @@ class AutoDrawTab(Tab):
             cx, cy = w / 2.0, h / 2.0
         else:
             cx = cy = 0.0
-        self._pad_array = [np.asarray(p, float) for p in tp.pad_array(
-            rows, cols, pad=pad_um * ppu, gap=gap_um * ppu,
-            origin=(cx, cy), centered=True)]
+        skip_center = bool(self._pa_skip_center.get())
+        try:
+            polys = tp.pad_array(rows, cols, pad=pad_um * ppu, gap=gap_um * ppu,
+                                 origin=(cx, cy), centered=True, skip_center=skip_center)
+        except ValueError as exc:       # even side with 'omit centre' -- refuse, don't guess
+            self._set_status(f"Pad array: {exc}", T.AMBER)
+            return
+        self._pad_array = [np.asarray(p, float) for p in polys]
         self._repaint()
+        hole = " (centre omitted)" if skip_center else ""
         self._pa_lbl.configure(
-            text=(f"{rows}x{cols} = {len(self._pad_array)} pads, {pad_um:g} µm on a "
+            text=(f"{rows}x{cols} = {len(self._pad_array)} pads{hole}, {pad_um:g} µm on a "
                   f"{pad_um + gap_um:g} µm pitch. Exports on the contact layer."),
             foreground=T.INK_SECONDARY)
         self._set_status(f"Pad array: {len(self._pad_array)} pads "
