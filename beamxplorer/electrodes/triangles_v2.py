@@ -231,14 +231,19 @@ def segment_triangles(img_d, *, min_area=300, max_area_frac=0.12, grid_thresh=0.
     for m in masks:
         for p in io.regionprops8(m):
             a = p.area
-            if a < min_area or a > max_area or p.solidity < solidity_gate:
+            # Area first: it is free, solidity is not. ``or`` short-circuits, so a region
+            # failing the size gate never pays for a convex hull.
+            if a < min_area or a > max_area:
+                continue
+            sol = io.region_solidity(p)         # the hull rasterisation -- see _imageops
+            if sol < solidity_gate:
                 continue
             rr = p.coords[:, 0]; cc = p.coords[:, 1]
             if accepted[rr, cc].sum() > 0.60 * a:
                 continue
             cands.append(_region_candidate(rr, cc, rows, cols, a,
                                            (p.centroid[1], p.centroid[0]), split=WHOLE))
-            if p.solidity >= 0.85:
+            if sol >= 0.85:
                 accepted[rr, cc] = True
 
     # 6. Pass 2 — split the union with a DT peak-seeded watershed (one marker per
@@ -254,7 +259,9 @@ def segment_triangles(img_d, *, min_area=300, max_area_frac=0.12, grid_thresh=0.
     lbl_split = _watershed_peaks(mask_union, dist, split_min_dist)
     for p in measure.regionprops(lbl_split):
         a = p.area
-        if a < min_area or a > max_area or p.solidity < solidity_gate:
+        if a < min_area or a > max_area:
+            continue
+        if io.region_solidity(p) < solidity_gate:
             continue
         rr = p.coords[:, 0]; cc = p.coords[:, 1]
         if accepted[rr, cc].sum() > 0.50 * a:        # a clean single already covers it

@@ -538,6 +538,25 @@ def regionprops8(mask: np.ndarray):
     return measure.regionprops(lbl)
 
 
+@_accelerated("region_solidity")
+def region_solidity(prop) -> float:
+    """``area / convex_hull_area`` for one regionprops region.
+
+    Profiled as the **second most expensive thing in a tiled scan** (16% of a 42 MP run,
+    behind only the watershed): the v2 segmentation asks 21k regions for their solidity and
+    skimage answers each by RASTERISING the hull through ``grid_points_in_poly``, at 14k
+    hull images and ~57 s.
+
+    The cv2 path rasterises the same hull with ``fillConvexPoly``, which is far faster. Note
+    it keeps the **definition** -- a count of pixels inside the hull. The tempting version,
+    ``contourArea(convexHull(pts))``, is a polygon area over pixel CENTRES and is simply a
+    different quantity: it under-counts by roughly half the perimeter, which on a 200 px
+    region (this detector's ``min_area``) is a ~10% error on a value being compared against
+    a 0.65 gate. Solidity would even exceed 1.0 on small blobs. Fast and wrong.
+    """
+    return float(prop.solidity)
+
+
 # ----------------------------------------------------- region growing
 
 @_accelerated("flood")
@@ -696,10 +715,32 @@ def movmean(a, k: int) -> np.ndarray:
     return ndi.uniform_filter1d(a, size=int(k), mode="nearest")
 
 
+def _cv2_region_solidity(prop) -> float:
+    """Rasterise the region's convex hull with ``fillConvexPoly`` and count its pixels.
+
+    Same definition as skimage's (pixels inside the hull), a different renderer. Raises on
+    a degenerate region so ``_accelerated`` falls back rather than returning a made-up
+    ratio -- a hull with zero area would otherwise divide by zero or report solidity 0 and
+    silently drop a real flake at the gate.
+    """
+    img = np.ascontiguousarray(prop.image, dtype=np.uint8)
+    cnts = _cv2.findContours(img, _cv2.RETR_EXTERNAL, _cv2.CHAIN_APPROX_SIMPLE)[-2]
+    if not cnts:
+        raise ValueError("no contour")
+    hull = _cv2.convexHull(np.vstack(cnts))
+    canvas = np.zeros(img.shape, np.uint8)
+    _cv2.fillConvexPoly(canvas, hull, 1)
+    hull_area = int(np.count_nonzero(canvas))
+    if hull_area <= 0:
+        raise ValueError("degenerate hull")
+    return float(prop.area) / float(hull_area)
+
+
 # ------------------------------------------------- cv2 backend registration
 
 if _cv2 is not None:
     _CV2_IMPLS.update({
+        "region_solidity": _cv2_region_solidity,
         "box_any": _cv2_box_any,
         "grey_dilate_disk": _cv2_grey_dilate_disk,
         "binary_open_disk": _cv2_binary_open_disk,

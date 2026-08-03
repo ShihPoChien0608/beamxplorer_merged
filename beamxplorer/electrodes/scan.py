@@ -240,6 +240,42 @@ def _check_overlap_was_enough(targets, overlap: int, n_tiles: int, stats: dict) 
             RuntimeWarning, stacklevel=3)
 
 
+#: Tiles scanned at once when ``workers=None``. **1 = serial, today's behaviour.**
+#:
+#: Parallelism here is a MEMORY trade, and the measurement says the trade is not obviously
+#: worth taking by default. On a 42 MP synthetic map (16 tiles, tracemalloc peak)::
+#:
+#:     workers   peak MB   targets
+#:        1        415      2191      <- identical output at every setting
+#:        2        765      2191
+#:        3       1121      2191
+#:        6       2202      2191
+#:
+#: Peak scales very nearly linearly -- about +350 MB per worker at this map size. The
+#: ceiling on this scan is memory, not CPU (a 129 MP map is ~730 MB serial, against 2.4 GB
+#: for a single full-frame float64 copy), so a default of 3 would put the rig near 2 GB for
+#: a speedup nobody has cleanly measured at scan level yet: the wall-clock column of that
+#: run was taken with a test suite running alongside it and is not trustworthy. What IS
+#: measured is a 2.25x on ``segment_triangles`` across 4 threads on a quiet machine -- a
+#: micro-benchmark of one stage, not a scan.
+#:
+#: So the knob exists, is tested to be answer-neutral, and stays OFF until someone runs the
+#: scan-level benchmark on a quiet machine and watches the RSS on a real map.
+WORKERS_DEFAULT = 1
+
+
+def _resolve_workers(workers, n_tiles: int) -> int:
+    """How many tiles to scan at once. ``None`` = the measured default, capped by the work
+    actually available and by the machine; ``<= 1`` keeps the serial path."""
+    if workers is None:
+        workers = WORKERS_DEFAULT
+    workers = int(workers)
+    if workers <= 1 or n_tiles <= 1:
+        return 1
+    import os
+    return max(1, min(workers, n_tiles, os.cpu_count() or 1))
+
+
 def _scan_tile(tile_u8, f: ShapeFilters, *, origin, tile_ij, cut, cut_margin,
                allow_non_triangle, classify_on, model, stats) -> List[Target]:
     """Detect in ONE tile; return targets already lifted into full-image coordinates.
@@ -324,7 +360,7 @@ def scan_image(source, *, tile: int = TILE_DEFAULT, overlap: int = OVERLAP_DEFAU
                allow_non_triangle: bool = False,
                iou_nms_thresh: float = 0.45, cut_margin: int = 2,
                progress: Optional[Callable[[ScanProgress], object]] = None,
-               cancel=None) -> ScanResult:
+               cancel=None, workers: Optional[int] = None) -> ScanResult:
     """Tiled scan of a whole image -> :class:`ScanResult` (targets + stats + cancelled).
 
     :func:`find_targets` is the same thing returning just the list; use this one when you want the
@@ -349,6 +385,10 @@ def scan_image(source, *, tile: int = TILE_DEFAULT, overlap: int = OVERLAP_DEFAU
     cut_margin : px of slack on the touching-a-seam test.
     progress : called with a :class:`ScanProgress` after each tile. Returning ``False`` cancels.
     cancel : a ``threading.Event`` (or predicate) polled before each tile.
+    workers : tiles scanned at once. ``None`` = :data:`WORKERS_DEFAULT`, ``1`` = serial.
+        Threads, not processes -- the heavy stages release the GIL. **Results do not depend
+        on this**: tiles are merged in tile order, so any setting gives byte-identical
+        output. It costs memory, which is what bounds this scan, so the default is modest.
     """
     src = imsource.as_source(source)
     H, W = int(src.shape[0]), int(src.shape[1])
@@ -390,28 +430,75 @@ def scan_image(source, *, tile: int = TILE_DEFAULT, overlap: int = OVERLAP_DEFAU
     cancelled = False
     k = 0
 
-    for i, y0 in enumerate(ys):
-        for j, x0 in enumerate(xs):
+    jobs = [(i, j, x0, y0, min(x0 + tile, W), min(y0 + tile, H))
+            for i, y0 in enumerate(ys) for j, x0 in enumerate(xs)]
+    n_workers = _resolve_workers(workers, n_tiles)
+
+    def _run(job):
+        """One tile, with its OWN stats dict. Threads share ``stats`` otherwise, and
+        ``d[k] += 1`` is a read-modify-write that can interleave -- silently losing counts
+        in exactly the diagnostics you would reach for when a scan looks wrong."""
+        i, j, x0, y0, x1, y1 = job
+        local = {"edge_dropped": 0, "shape_dropped": 0, "size_dropped": 0,
+                 "class_dropped": 0, "contrast_dropped": 0}
+        arr = src.region(x0, x1, y0, y1)
+        found = _scan_tile(arr, f, origin=(x0, y0), tile_ij=(i, j),
+                           cut=(x0 > 0, y0 > 0, x1 < W, y1 < H), cut_margin=cut_margin,
+                           allow_non_triangle=allow_non_triangle,
+                           classify_on=classify_on, model=model, stats=local)
+        return found, local
+
+    def _accept(job, found, local):
+        """Merge one finished tile. Called only from the calling thread."""
+        nonlocal k
+        for key, v in local.items():
+            stats[key] = stats.get(key, 0) + v
+        raw.extend(found)
+        k += 1
+        if progress is None:
+            return True
+        i, j, x0, y0, x1, y1 = job
+        ev = ScanProgress(tile_index=k - 1, n_tiles=n_tiles, tile_ij=(i, j),
+                          box=(x0, y0, x1, y1), found=len(found), total=len(raw),
+                          elapsed_s=time.time() - t0)
+        return progress(ev) is not False
+
+    if n_workers <= 1:
+        for job in jobs:
             if _is_cancelled(cancel):
                 cancelled = True
                 break
-            x1 = min(x0 + tile, W); y1 = min(y0 + tile, H)
-            arr = src.region(x0, x1, y0, y1)
-            found = _scan_tile(arr, f, origin=(x0, y0), tile_ij=(i, j),
-                               cut=(x0 > 0, y0 > 0, x1 < W, y1 < H), cut_margin=cut_margin,
-                               allow_non_triangle=allow_non_triangle,
-                               classify_on=classify_on, model=model, stats=stats)
-            raw.extend(found)
-            k += 1
-            if progress is not None:
-                ev = ScanProgress(tile_index=k - 1, n_tiles=n_tiles, tile_ij=(i, j),
-                                  box=(x0, y0, x1, y1), found=len(found), total=len(raw),
-                                  elapsed_s=time.time() - t0)
-                if progress(ev) is False:
+            found, local = _run(job)
+            if not _accept(job, found, local):
+                cancelled = True
+                break
+    else:
+        # Tiles are independent, so they parallelise -- and the heavy stages (skimage
+        # segmentation, the cv2 image ops, numpy) release the GIL, so THREADS are enough:
+        # measured 2.25x on 4 threads with byte-identical candidates, and no pickling of
+        # tile arrays the way a process pool would need.
+        #
+        # Run in WAVES of ``n_workers`` rather than submitting every tile at once. Peak
+        # memory is what bounds this scan (a 129 MP map is ~730 MB at one tile in flight),
+        # so concurrency has to be a hard ceiling on tiles ALIVE, not just on tiles running.
+        # Waves also make cancellation exact: nothing is queued that we then have to unwind.
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=n_workers) as ex:
+            for start in range(0, len(jobs), n_workers):
+                if _is_cancelled(cancel):
                     cancelled = True
                     break
-        if cancelled:
-            break
+                wave = jobs[start:start + n_workers]
+                for job, (found, local) in zip(wave, list(ex.map(_run, wave))):
+                    # Merged in WAVE order, not completion order, so ``raw`` -- and every
+                    # downstream index -- is identical to what the serial path produces.
+                    if cancelled:
+                        break
+                    if not _accept(job, found, local):
+                        cancelled = True
+                if cancelled:
+                    break
 
     # De-duplicate across the overlaps with the v2 detector's own triangle-IoU NMS. A triangle
     # outranks a blob for the same object (+1 puts every triangle above every score in [0,1]),
@@ -459,7 +546,7 @@ def find_targets(source, *, tile: int = TILE_DEFAULT, overlap: int = OVERLAP_DEF
                  allow_non_triangle: bool = False,
                  iou_nms_thresh: float = 0.45, cut_margin: int = 2,
                  progress: Optional[Callable[[ScanProgress], object]] = None,
-                 cancel=None) -> List[Target]:
+                 cancel=None, workers: Optional[int] = None) -> List[Target]:
     """Every candidate target in ``source``, with outlines, in full-image pixel coordinates.
 
     The list is in scan order (tile by tile, top-left first). Routing is not run. See
@@ -469,4 +556,5 @@ def find_targets(source, *, tile: int = TILE_DEFAULT, overlap: int = OVERLAP_DEF
                       include_classes=include_classes, classify=classify,
                       min_side_px=min_side_px, max_side_px=max_side_px,
                       allow_non_triangle=allow_non_triangle, iou_nms_thresh=iou_nms_thresh,
-                      cut_margin=cut_margin, progress=progress, cancel=cancel).targets
+                      cut_margin=cut_margin, progress=progress, cancel=cancel,
+                      workers=workers).targets

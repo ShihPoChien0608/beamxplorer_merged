@@ -173,6 +173,32 @@ def test_untiled_and_tiled_agree(planted):
         assert len(_near(one, c)) == 1
 
 
+def test_results_do_not_depend_on_the_worker_count(planted):
+    """Scanning tiles in parallel is a speed knob, never an answer knob.
+
+    Tiles are merged in TILE order rather than completion order for exactly this reason, so
+    every downstream index -- and the NMS that runs over ``raw`` -- sees the same sequence
+    whatever the thread scheduler did. A scan whose output depended on load would be
+    unreproducible in the one direction that matters: two operators comparing the same chip.
+    """
+    serial = scan_image(planted, tile=200, overlap=130, workers=1)
+    for w in (2, 3):
+        par = scan_image(planted, tile=200, overlap=130, workers=w)
+        assert len(par.targets) == len(serial.targets), f"workers={w} changed the count"
+        for a, b in zip(serial.targets, par.targets):
+            assert np.allclose(a.triangle, b.triangle), f"workers={w} changed a triangle"
+            assert a.tile_ij == b.tile_ij, f"workers={w} reordered the targets"
+        for key in ("raw", "edge_dropped", "shape_dropped", "duplicates_removed"):
+            assert par.stats[key] == serial.stats[key], (
+                f"workers={w} changed stats[{key!r}] -- the per-tile counters are racing")
+
+
+def test_a_worker_count_above_the_tile_count_is_harmless(planted):
+    """One tile, many workers: the pool must not be asked for more work than exists."""
+    one = scan_image(planted, tile=IMG, overlap=0, workers=8)
+    assert len(one.targets) == len(CENTRES)
+
+
 def test_overlap_must_be_positive_for_a_multi_tile_image(planted):
     """overlap=0 drops every seam-straddling object from BOTH tiles -- it vanishes with no error.
     Refusing beats under-reporting a chip the operator cannot re-inspect."""
