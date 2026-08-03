@@ -398,9 +398,17 @@ def _diagnose_collisions(result, *, obstacles=None, all_pads=None, source=None, 
     connecting to), ``lead-device`` (crosses another flake's electrode), ``material-bridge`` (stray
     material shorts the leads = parallel connection). Each entry: ``{kind, point, desc}``."""
     from beamxplorer.electrodes.geometry import polygons_overlap
+    from beamxplorer.electrodes.drc import check_device
     leads = [np.asarray(l, float) for l in result.get("leads", []) if l is not None and len(l) >= 3]
     used_bboxes = {tuple(round(x, 2) for x in b) for b in result.get("detected", [])}
     out = []
+    # Shorted TERMINALS (contact-contact, contact-lead). This used to be checked nowhere:
+    # every rule below looks only at ``leads``, so a device whose contact stripes were one
+    # connected blob -- which is what _gen_hall built for months -- passed silently.
+    for v in check_device(result):
+        if v.kind == "lead-lead":
+            continue                    # the loop below already reports these, with points
+        out.append({"kind": v.kind, "point": v.point, "desc": v.desc})
     for i in range(len(leads)):
         for j in range(i + 1, len(leads)):
             if polygons_overlap(leads[i], leads[j], 0.0):

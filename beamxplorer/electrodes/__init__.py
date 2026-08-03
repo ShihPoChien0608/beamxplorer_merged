@@ -60,6 +60,10 @@ except ImportError as e:   # pragma: no cover
     ) from e
 
 from .assign import Assignment, Edge, assign_electrodes
+# Device-level DRC: does a generated device short its own terminals? Pure geometry over a
+# generate_electrode_polys result -- the check that was missing when _gen_hall shipped six
+# galvanically-connected terminals for months.
+from .drc import Violation, check_device, format_violations, has_shorts
 from .geometry import (arc_chamfer, line_segment_intersect, offset_polyline,
                        order_ccw, pad_perp_entry, polygons_overlap)
 from .pads import Pad, detect_contact_pads
@@ -108,4 +112,6 @@ __all__ = [
     # geometry helpers
     "line_segment_intersect", "offset_polyline", "arc_chamfer",
     "pad_perp_entry", "polygons_overlap", "order_ccw",
+    # device-level DRC (shorted terminals)
+    "check_device", "has_shorts", "format_violations", "Violation",
 ]

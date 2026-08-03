@@ -94,18 +94,38 @@ Last updated after the editor hotkeys (`fafb406`).
 - **`align_polys` persistence in `.adproj`** — the alignment layer exports to GDS but
   does not survive project save/load (the recognition GUI does persist it).
 
+### Docs
+- **Prepare a manual.** Needs one scoping decision: `docs/MANUAL.md` is already a
+  thorough *operator* manual, so this is either (a) bringing it current, (b) a second
+  *developer/API* manual, or (c) both. Gaps in the existing one either way — it was
+  written at `e62ce58` and these shipped after it: **no Pad Array section** (`22708ee`,
+  plus "Omit centre pad" in `7a724c5`), **no DRC** (`drc.check_device`), §6.11 "Keys over
+  the view" predates the `fafb406` hotkeys, and slicing (`5fb904a`) may be uncovered.
+  Raw material for (b) already exists in `CLAUDE.md` + module docstrings — organising,
+  not research. CLAUDE.md warns docs drift is this repo's recurring dangerous bug: state
+  what is true now, not what was intended.
+
 ### Pad array follow-ups (from `22708ee`)
 - Optional **dedicated pad layer** instead of the contact layer (7).
 - **Don't slice the pad array** with `slice_devices` — currently it becomes one extra
   sliced file; may prefer it as a single shared base layer.
+- ~~Omit cells / no centre pad~~ — **done** (`7a724c5`): `skip` + `skip_center`.
+
+### DRC follow-ups (from this session)
+- **Gate EXPORT on `drc.check_device`.** The module and its cross-pattern invariant test
+  exist; nothing blocks a shorted device from being written to GDS yet. Export is the
+  irreversible step, so it is the natural place for the last honest check.
+- **Min-gap clearance from a process profile.** `check_device(clearance=...)` takes the
+  lift-off min-gap but every caller passes the 0.0 default (hard shorts only).
+- **Terminal roles.** Violations say "terminals 1/2 shorted" because the engine has no
+  concept of I+/I-/V1+; naming them would make both the DRC and a netlist export readable.
 
 ### Polish
 - **rect_bar GUI defaults to 4-terminal** (shared "N electrodes" field defaults to 4);
   decide whether rect_bar should default to 2.
 - **Method vs Pattern tooltip asymmetry** — Method lists all four; Pattern shows only
   the current selection.
-- **Stale docstring `generate.py:23-24`** — claims `recognize.py` still carries its own
-  generator copy; untrue since 2026-07-16.
+- ~~Stale docstring `generate.py:23-24`~~ — **done** (`7a724c5`).
 - **`beamxplorer_merged/` nested clone** still on disk (locally excluded) — decide
   whether to delete.
 - **Resist-contrast Tier 1** (design note only, `docs/resist_contrast.md`): flat-field
