@@ -95,15 +95,15 @@ Last updated after the editor hotkeys (`fafb406`).
   does not survive project save/load (the recognition GUI does persist it).
 
 ### Docs
-- **Prepare a manual.** Needs one scoping decision: `docs/MANUAL.md` is already a
-  thorough *operator* manual, so this is either (a) bringing it current, (b) a second
-  *developer/API* manual, or (c) both. Gaps in the existing one either way — it was
-  written at `e62ce58` and these shipped after it: **no Pad Array section** (`22708ee`,
-  plus "Omit centre pad" in `7a724c5`), **no DRC** (`drc.check_device`), §6.11 "Keys over
-  the view" predates the `fafb406` hotkeys, and slicing (`5fb904a`) may be uncovered.
-  Raw material for (b) already exists in `CLAUDE.md` + module docstrings — organising,
-  not research. CLAUDE.md warns docs drift is this repo's recurring dangerous bug: state
-  what is true now, not what was intended.
+- ~~Prepare a manual~~ — **done** for the *operator* manual: `docs/MANUAL.md` brought
+  current (new §6.9 Pad array, slicing in §6.8, the full hotkey table in §6.12, the Hall
+  contact-separation note, and three new troubleshooting entries). Sections renumbered,
+  6.9-6.12.
+- **Still open: a DEVELOPER/API manual**, if wanted — the option not taken above. Raw
+  material already exists in `CLAUDE.md` + module docstrings; organising, not research.
+- **The DRC has no cockpit surface.** `drc.check_device` is documented in the manual as
+  a scripted-user tool because that is what it is today; if export gets gated on it (see
+  below), §6.5 and §6.10 need updating to match.
 
 ### Pad array follow-ups (from `22708ee`)
 - Optional **dedicated pad layer** instead of the contact layer (7).

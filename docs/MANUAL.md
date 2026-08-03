@@ -176,6 +176,12 @@ a one-line description of what it does.
 > exactly that size or **refused** — never silently shrunk. That is deliberate: a bar
 > quietly made smaller measures a different device than the one you asked for.
 
+> **Hall bar contacts stop short of the middle.** Each contact reaches only as far as it
+> can without meeting the one facing it, leaving bare flake between them. If they met,
+> the two probes would be one piece of metal and the "Hall voltage" you measured would be
+> a measurement of the metal, not the flake. On a flake too small to keep all six
+> contacts apart the pattern is **refused** — see §9.
+
 **Settings…** (button next to *Method*) holds the set-once-per-process values: **Edge
 clearance** (how close a shape may come to the flake edge), **Min feature** (the
 floor below which a shape is refused), rotation, pad threshold, timeout, the etch
@@ -190,6 +196,11 @@ contact pad for each terminal, widening toward the pad.
   **both** faces so every pad is usable — you no longer need N pads on one side.
 - **On-material guard.** For an irregular flake, an etched shape that would land over
   bare substrate is **refused** with a message rather than exposed as a dead device.
+- **Shorted terminals are refused, not drawn.** Where two contacts of the same device
+  would meet inside the flake, the pattern is refused instead of routed — a device whose
+  terminals are already connected exports and fabricates perfectly happily, and you only
+  find out at the probe station. (Scripted users: `beamxplorer.electrodes.drc.check_device`
+  runs the same check over any generated device. It is not a cockpit button yet.)
 - **Force** — if a clean route cannot be found, Force emits a best-effort route (leads
   may touch) for you to hand-correct. It keeps trying, at wider bend angles, right up
   to the timeout.
@@ -223,7 +234,46 @@ real substrate:
 3. Tick **Also add local marks around each device** to place cross fiducials around
    every device on export.
 
-### 6.9 Export and save
+The same section holds **Export one file per device (for separate exposure / local
+alignment)**. With it on, export writes `<name>_dev1.gds`, `<name>_dev2.gds`, … instead
+of one file — so the litho tool exposes each device separately and re-registers it to
+its *own* local marks, which bounds placement error to those marks rather than to the
+whole field. Turn the local marks on as well, or the slices carry no fiducials to
+register to.
+
+### 6.9 Pad array
+
+The **Pad Array** section (collapsed) lays down a regular grid of square contact pads —
+the pre-patterned landing grid that devices route to. Use it when the chip has no pads
+yet and you are designing them alongside the devices.
+
+| Field | Meaning |
+|---|---|
+| **Rows** / **Columns** | Grid size. |
+| **Pad size** (µm) | The side of each square pad (default 150). |
+| **Gap** (µm) | Edge-to-edge spacing between pads (default 100), so the centre-to-centre pitch is 250. |
+| **Omit centre pad (odd rows/cols)** | Leave the middle cell empty. |
+
+**Generate array** builds the grid at the current scale, centred on the view, and draws
+it as an overlay; **Clear** removes it. It exports on the **contact layer (7)** with the
+device metal — and can be exported on its own, with no device placed.
+
+**Omit centre pad** is for the common layout where the device sits in the middle and the
+pads ring it:
+
+```
+(0,0) (0,1) (0,2)
+(1,0)   .   (1,2)      3 x 3 with the centre omitted = 8 pads
+(2,0) (2,1) (2,2)
+```
+
+Two things worth knowing. The hole does **not** re-flow the grid — every surviving pad
+keeps the position it had in the full array, so punching a hole never shifts pads a
+device is already routed to. And it needs an **odd** row *and* column count: a 4×4 has
+no single centre cell, so the tab refuses with a message rather than silently dropping
+one of the four middle pads, and your existing array is left untouched.
+
+### 6.10 Export and save
 
 - **Export GDS** (in the Run Strip) — writes a layered GDS of every placed device,
   plus the alignment layer if you made one. You can export the alignment layer alone,
@@ -232,22 +282,31 @@ real substrate:
   devices, hand edits, scale). **Loading a project redraws the saved geometry; it
   never re-routes**, so your corrections come back exactly as you left them.
 
-### 6.10 Scan & Stitch (whole wafer)
+### 6.11 Scan & Stitch (whole wafer)
 
 **Scan…** opens the multi-site scan — move the stage across the wafer, detect at each
 site, and stitch the results. Set the site grid, calibrate the stage-to-camera
 rotation, and run.
 
-### 6.11 Keys over the view
+### 6.12 Keys over the view
 
 | Key | Action |
 |---|---|
 | **G** | Generate the picked target |
 | **F** | Fit the view |
+| **+ / −** | Zoom in / out |
 | **Enter / double-click** | Close the drawn shape |
+| **Del** | Clear the current pick |
+| **Ctrl+S** | Save the project |
+| **Ctrl+O** | Open a project |
+| **Ctrl+E** | Export GDS |
 | **Esc** | Cancel drawing / measuring |
 | **W A S D / arrows** | Pan the view |
 | **Mouse wheel** | Zoom (or pan, in touchpad mode) |
+
+**Del** clears the *current pick* — the fitted-but-not-yet-routed target. It deliberately
+does **not** remove devices you have already placed: there is no undo, so removing a
+committed device stays behind **Clear all** and the right-click menu.
 
 The **Help** button on the toolbar lists these plus the navigation keys.
 
@@ -298,6 +357,14 @@ Sizes are in **µm**; blank means *auto-fit* unless noted.
 - **The device came out smaller than expected.** You pinned a dimension the flake
   could not host at full size; a bar that fits along the longest edge is used. Give a
   blank size to auto-fit, or pick a bigger flake.
+- **"Flake too small for non-overlapping Hall contacts" / "Hall contacts would overlap
+  on this flake."** A Hall bar needs six contacts that all stay clear of one another; on
+  this flake there is no depth that keeps them apart. Pick a larger or more elongated
+  flake, or reduce **Wire width** / **Gap**. This is a refusal on purpose — the
+  alternative is a device whose probe pairs are shorted together before you measure it.
+- **"Omit centre pad" did nothing / was refused.** It needs an **odd** number of rows
+  *and* columns. A 4×4 grid has no single middle cell, so it refuses rather than guess
+  which of the four centre pads to drop.
 - **Resist-coated chips.** Detection is tuned for bare SiO₂/Si; a photoresist overlayer
   collapses flake contrast and the detector may find nothing. Image and align on the
   **bare** chip first (see the alignment layer and `docs/resist_contrast.md`).
