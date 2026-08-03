@@ -963,6 +963,51 @@ def test_a_clean_device_exports_with_no_drc_prompt(tab, cockpit, monkeypatch, tm
     assert out.exists()
 
 
+def test_no_profile_means_the_export_drc_checks_hard_shorts_only(tab, cockpit, monkeypatch,
+                                                                 tmp_path):
+    """Adopting a process profile is what opts you into the stricter min-gap check. With
+    no profile the behaviour must be exactly what it was before profiles existed."""
+    app, root = cockpit
+    out = tmp_path / "noprofile.gds"
+    asked = _no_dialogs(tab, monkeypatch, out, confirm=True)
+    assert tab._profile is None
+    _place(tab)                                   # a clean, non-shorted device
+    seen = []
+    real = tab._mods["drc"].check_device
+    monkeypatch.setattr(tab._mods["drc"], "check_device",
+                        lambda r, **k: (seen.append(k.get("clearance", 0.0)), real(r, **k))[1])
+    done = []
+    monkeypatch.setattr(tab, "_exported", lambda r: done.append(r))
+    tab._export_gds()
+    _pump(root, lambda: done, what="export with no profile")
+    assert seen == [0.0], f"expected a 0.0 clearance without a profile, got {seen}"
+    assert not asked
+
+
+def test_a_process_profile_supplies_the_export_drc_min_gap(tab, cockpit, monkeypatch,
+                                                           tmp_path):
+    """With a profile loaded, the gate asks 'will this survive lift-off?' instead of only
+    'is this a hard short?'."""
+    from beamxplorer.electrodes.process import ProcessProfile
+
+    app, root = cockpit
+    out = tmp_path / "profile.gds"
+    _no_dialogs(tab, monkeypatch, out, confirm=True)
+    tab._upp.set("0.5")                                     # 2 px/µm
+    tab._profile = ProcessProfile(name="t", liftoff_min_gap_um=3.0)
+    _place(tab)
+    seen = []
+    real = tab._mods["drc"].check_device
+    monkeypatch.setattr(tab._mods["drc"], "check_device",
+                        lambda r, **k: (seen.append(k.get("clearance", 0.0)), real(r, **k))[1])
+    done = []
+    monkeypatch.setattr(tab, "_exported", lambda r: done.append(r))
+    tab._export_gds()
+    _pump(root, lambda: done, what="export with a profile")
+    assert seen == [6.0], f"3 um at 2 px/um should be a 6 px clearance, got {seen}"
+    tab._profile = None                                     # the tab fixture is shared
+
+
 def test_export_writes_the_terminal_map_beside_the_gds(tab, cockpit, monkeypatch, tmp_path):
     """The map travels with the GDS -- without it, which pad is which lives only in the
     operator's head, and it is read weeks later at a probe station."""

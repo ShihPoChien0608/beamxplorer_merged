@@ -88,14 +88,43 @@ pairs on exactly this basis. If you write a generator, preserve the alignment.
 **An empty `leads` means refusal, and `msg` says why.** Refusing is a first-class outcome
 here, not an error path: see *no silent fudging* in `CLAUDE.md`.
 
-### 2.3 The image source
+### 2.3 The process profile (µm)
+
+`electrodes/process.py` holds the numbers that describe *how you fabricate* — wire, gap,
+overhang, min feature, edge clearance, pad size/pitch, and the lift-off minimum gap — as
+one named, serialisable `ProcessProfile`. It is **microns only**, because those are
+physical facts independent of magnification, and it converts to pixels in exactly one
+place:
+
+```python
+prof = ProcessProfile.load("405nm_liftoff.json")
+kw   = prof.resolve(ppu)            # {wire_px, gap_px, overhang_px, wide_mult}
+sp   = prof.shape_params(ppu)       # {min_width, margin} -- blanks omitted, never sent as 0
+```
+
+`resolve()` deliberately applies the same floors the AutoDraw tab always has
+(`wire_px >= 0.5`, `gap_px >= 1.0`), and a test pins the two together. **Two conversion
+paths that disagree is the bug this module exists to prevent** — you would design against
+one set of numbers and fabricate with another.
+
+`liftoff_min_gap_um` is what turns `drc.check_device` from *"is this a hard short?"* into
+*"will this survive lift-off?"*. It defaults to **0.0** and the cockpit's profile defaults
+to `None`, so adopting a profile changes nothing until you set one — raising it flags
+designs a hard-short check passes, and that has to be a deliberate act by someone who
+knows their process.
+
+`from_dict` **rejects** unknown keys rather than ignoring them: a typo'd key would
+otherwise leave the real value at its default, and you would fabricate against a number
+you thought you had changed.
+
+### 2.4 The image source
 
 The engine never takes a full array. It takes a **source** with `.shape` and
 `.region(x0, x1, y0, y1, step=1)`, so a 129 MP wafer map is read in windows
 (`electrodes/imsource.py`: `open_source`, `ArraySource`, `BmpMemmapSource`). Anything
 duck-typed to those two members works — test doubles in the suite are ~4 lines.
 
-### 2.4 The etch-shape fitter
+### 2.5 The etch-shape fitter
 
 A fitter takes the triangle and a context and returns:
 

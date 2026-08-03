@@ -118,9 +118,8 @@ Last updated after the editor hotkeys (`fafb406`).
   six. Violations still say "terminals 1/2" — wiring `roles` INTO the violation text is a
   cheap follow-up.
 - ~~Terminal map sidecar~~ — **done**: `<name>.terminals.json` beside the GDS.
-- **Min-gap clearance from a process profile.** `check_device(clearance=...)` takes the
-  lift-off min-gap but every caller passes the 0.0 default (hard shorts only). Needs the
-  process profile below to have somewhere to read the real number from.
+- ~~Min-gap clearance from a process profile~~ — **done**: the export gate reads
+  `profile.drc_clearance_px(ppu)` when a profile is set.
 - **Sidecar for the sliced case.** `write_terminal_map` is called once with the parent
   path; a per-slice `_devN.terminals.json` may be more useful when `slice_devices` is on.
 - **`site` is always null.** `build_terminal_map` accepts a `site=` but the GUI does not
@@ -133,9 +132,15 @@ Last updated after the editor hotkeys (`fafb406`).
   Re-record intentional changes with `BX_UPDATE_GOLDEN=1 pytest
   tests/test_golden_geometry.py` and commit the diff. Verified non-vacuous: perturbing
   `_gen_hall`'s 0.6 depth to 0.55 fails exactly the 3 hall cases where that constant binds.
-- **`ProcessProfile` in µm.** Min feature, min gap, pad size/pitch, overhang are scattered
-  kwargs + GUI fields. One profile resolved once to px would let 405 nm lift-off and e-beam
-  be swapped without hunting constants — and it is what the DRC needs as input.
+- ~~`ProcessProfile` in µm~~ — **done**: `electrodes/process.py`, a named µm profile that
+  resolves to px in ONE place (pinned by test to the AutoDraw tab's own arithmetic).
+  Built-ins: `default` (reproduces today's shipped values), `405nm-liftoff`, `ebeam-fine`;
+  JSON save/load, unknown keys refused rather than ignored. Supplies the export DRC's
+  min-gap — but `tab._profile` defaults to None, so behaviour is unchanged until a profile
+  is set.
+  **Not yet wired:** no GUI to load/save one (set `tab._profile` in code today), and
+  `_read_params` still reads the individual fields rather than a profile. Making the
+  Settings dialog load a profile INTO those fields is the natural next step.
 - **Units at the boundary.** px vs µm is convention-only today. A consistent `_um`/`_px`
   suffix rule (or a typed quantity) would prevent a µm value reaching a px API.
 

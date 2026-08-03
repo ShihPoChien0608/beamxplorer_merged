@@ -67,6 +67,9 @@ from .drc import Violation, check_device, format_violations, has_shorts
 # Which physical pad is which terminal, in microns -- the sidecar that keeps a
 # fabricated chip readable once the micrograph is closed.
 from .terminalmap import build_terminal_map, sidecar_path, write_terminal_map
+# A named fabrication process in microns -- the one place the physical numbers live,
+# and the only place they turn into pixels.
+from .process import BUILTIN_PROFILES, ProcessProfile, default_profile
 from .geometry import (arc_chamfer, line_segment_intersect, offset_polyline,
                        order_ccw, pad_perp_entry, polygons_overlap)
 from .pads import Pad, detect_contact_pads
@@ -119,4 +122,6 @@ __all__ = [
     "check_device", "has_shorts", "format_violations", "Violation",
     # terminal map sidecar
     "build_terminal_map", "write_terminal_map", "sidecar_path",
+    # fabrication process profile (um)
+    "ProcessProfile", "BUILTIN_PROFILES", "default_profile",
 ]

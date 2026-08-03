@@ -369,6 +369,10 @@ class AutoDrawTab(Tab):
         # full-frame px. Exported on the contact layer, so it lands with the
         # device metal it is the landing grid for. Not a device, not detected pads.
         self._pad_array = []
+        # An optional ProcessProfile (electrodes/process.py). None == today's behaviour:
+        # the export DRC checks hard shorts only. Set one and it uses that process's
+        # lift-off minimum gap instead, which flags shapes close enough to merge.
+        self._profile = None
         self._route_queue = []      # candidates Route-all has yet to route
         self._routing_all = False   # a Route-all batch is in flight
         self._routed_all_n = 0      # device count that batch would reach if all ok
@@ -2285,10 +2289,21 @@ class AutoDrawTab(Tab):
         drc = self._mods.get("drc")
         if drc is None or not self._devices:
             return True
+        # With a process profile loaded, ask the stronger question: not just "is this a
+        # hard short?" but "are these two shapes close enough to merge in lift-off?".
+        # Without one the clearance is 0.0, which is exactly today's behaviour -- adopting
+        # a profile is what opts you in, never a default inherited from a docstring.
+        clearance = 0.0
+        prof = getattr(self, "_profile", None)
+        if prof is not None:
+            try:
+                clearance = prof.drc_clearance_px(self._ppu())
+            except Exception:
+                clearance = 0.0
         findings, forced = [], False
         for i, d in enumerate(self._devices):
             try:
-                vs = drc.check_device(d["res"])
+                vs = drc.check_device(d["res"], clearance=clearance)
             except Exception:               # a checker fault must never block an export
                 continue
             if vs:
