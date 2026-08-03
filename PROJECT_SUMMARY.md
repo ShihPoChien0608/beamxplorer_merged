@@ -1,19 +1,26 @@
 # Project summary & handoff — BeamXplorer (merged)
 
 Status snapshot and the pending backlog, so any session can pick up cleanly.
-Last updated after the editor hotkeys (`fafb406`).
+Last updated after `ProcessProfile` (`8376011`).
 
 ---
 
 ## 1. Where things are
 
 - **Repo:** `beamxplorer_merged` on GitHub `rn487801/beamxplorer_merged`.
-- **Branches:** `feat/find-targets-in-autodraw-tab` and `main` are kept identical.
-- **HEAD:** `fafb406` (editor hotkeys). **Everything is pushed** — `feat` and `main`
-  are both at `fafb406` on origin, working tree clean.
-- **Green baseline:** the last full suite ran clean at 451 passed, 2 xfailed
-  (~7–8 min). The 2 xfails are the known AutoDraw / QUEUE layout overflows at the
-  980×680 minsize floor — expected, not regressions.
+- **HEAD:** `8376011` (ProcessProfile), on branch
+  **`claude/pensive-grothendieck-ae6ce5`**, pushed, working tree clean.
+- **`main` and `feat/find-targets-in-autodraw-tab` are both still at `6171066`** — 8
+  commits behind. `main` fast-forwards cleanly (`git merge-base --is-ancestor main HEAD`
+  passes); merging it is a decision nobody has made yet, not an oversight.
+- **Green baseline:** 515 passed, 10 skipped, 2 xfailed (~9½ min) at `8376011`.
+  - The **2 xfails** are the known AutoDraw / QUEUE layout overflows at the 980×680
+    minsize floor — expected, not regressions.
+  - The **10 skips are environmental and fail open**: `test_gui_layout` skips its
+    1920×1080 and 1728×972 cases when the window manager will not give that size (it
+    offers 1540×845 on this profile). So a green suite does **not** prove the "must fit
+    1080p" guard ran. Check for `s` in the output when layout is what you changed. Earlier
+    runs on this same machine reported no skips, so it varies with the desktop.
 
 ### Environment (this `rn487` profile — read `CLAUDE.md` for why)
 
@@ -34,9 +41,11 @@ Last updated after the editor hotkeys (`fafb406`).
   exactly like a real invariant violation.
 - **Commit identity:** author `rn487801@gmail.com` (set repo-local). End messages with
   the `Co-Authored-By: Claude Opus 4.8` trailer.
-- **Push workflow:** `git push origin feat/find-targets-in-autodraw-tab`, then
-  `git branch -f main HEAD` and `git push origin main` (a clean fast-forward — verify
-  with `git merge-base --is-ancestor main HEAD`).
+- **Push workflow:** push the branch you are on (currently
+  `claude/pensive-grothendieck-ae6ce5`). To bring `main` up, `git branch -f main HEAD` and
+  `git push origin main` — verify it is a clean fast-forward first with
+  `git merge-base --is-ancestor main HEAD`. **This has not been done for the 8 commits
+  since `6171066`.**
 
 ---
 
@@ -44,6 +53,14 @@ Last updated after the editor hotkeys (`fafb406`).
 
 | Commit | What |
 |---|---|
+| `8376011` | **`ProcessProfile`** — the fabrication numbers in µm in one place; px conversion in exactly one function, pinned by test to the tab's own arithmetic. Supplies the export DRC's min-gap. Inert until a profile is set. |
+| `c37cdce` | **Golden-geometry corpus** — 45 cases pinned in `tests/data/golden_geometry.json`; re-record with `BX_UPDATE_GOLDEN=1`. Immediately caught a role-name collision (corbino's *inner* was labelled `I1`, same as a Hall bar's *current*). |
+| `3711f16` | **Export gated on the DRC** (warns + asks, does not block — Force emits touching leads on purpose) **+ terminal map sidecar** `<name>.terminals.json`. Threads `roles` through: the fitters' `current`/`voltage` tags were computed and discarded. |
+| `7b87d0d` | **Developer manual** (`docs/DEVELOPER.md`) — contracts + extension recipes, complementing rather than duplicating `CLAUDE.md`. |
+| `45059e4` | **Operator manual brought current** — Pad array §6.9, slicing, full hotkey table, Hall notes, 3 troubleshooting entries. |
+| `2ba8b07` | **`drc.py`** — the device-level shorted-terminal check that did not exist. `_diagnose_collisions` looked only at `leads`, and only on failure. |
+| `7a724c5` | **Pad array can omit cells** — `skip` + `skip_center` (the 3×3 ring around a centred device). |
+| `c5493ac` | **Hall bar no longer shorts its six terminals** — the 0.6/0.8 contact depths fused every Hall device into one piece of metal, from the initial commit. |
 | `fafb406` | **Editor hotkeys** — Ctrl+S / Ctrl+O / Ctrl+E, Delete, +/- over the view (registry-driven, Help-documented). |
 | `1d889c1` | This handoff document. |
 | `22708ee` | **Pad-array generator** — `testpattern.pad_array` + AutoDraw "Pad Array" section (150 µm pads / 100 µm gap / 250 µm pitch), exports on the contact layer. |
@@ -186,19 +203,32 @@ Read PROJECT_SUMMARY.md and CLAUDE.md first. Key context:
 - Use the conda env `bx` for everything, NOT .venv (.venv is dead on this profile
   and must not be deleted): C:\Users\rn487\anaconda3\envs\bx\python.exe
 - Run tests with: $env:PYTHONIOENCODING="utf-8"; <bx python> -m pytest tests/ -q
-  (~7-8 min; expect ~451 passed / 2 xfailed — the 2 xfails are known layout floor
-  overflows). Do not run compileall while the suite runs.
+  (~9-10 min; expect 515 passed / 10 skipped / 2 xfailed. The 2 xfails are known
+  layout floor overflows. The 10 skips are environmental — test_gui_layout skips
+  its 1920x1080 and 1728x972 cases when the window manager will not give that
+  size, so a green run does NOT prove the 1080p guard ran). Do not run compileall
+  while the suite runs.
 - The repo is on OneDrive and edited by more than one session — re-check
   git status/branch/HEAD before every commit, and never commit the nested
   beamxplorer_merged/ clone.
-- Branch feat/find-targets-in-autodraw-tab and main are kept identical, both at
-  HEAD fafb406 on origin (all pushed, tree clean). Commit as rn487801@gmail.com;
-  push feat, then fast-forward main (git branch -f main HEAD) and push it.
+- HEAD is 8376011 on branch claude/pensive-grothendieck-ae6ce5, pushed, tree
+  clean. main and feat/find-targets-in-autodraw-tab are BOTH still at 6171066,
+  8 commits behind; main fast-forwards cleanly but nobody has decided to merge
+  it. Commit as rn487801@gmail.com.
+- If you change deterministic geometry, tests/test_golden_geometry.py will fail
+  by design. Confirm the change was intended, then re-record with
+  BX_UPDATE_GOLDEN=1 pytest tests/test_golden_geometry.py and commit the diff.
 
-Pick up the pending backlog in PROJECT_SUMMARY.md section 3. Suggested next:
-fet3/hall two-sided routing — the same trick as the fet2/fetn two-sided work
-already shipped (each contact stripe crosses the flake, so a lead can leave the
-far end; add it as an escalation after the one-sided pass, preserving existing
-behaviour). Task #2 (richer slicing) is blocked on a design discussion; don't
-start it without the three answers noted in the summary.
+Pick up the pending backlog in PROJECT_SUMMARY.md section 3. Suggested next, in
+rough order of value:
+- A GUI to load/save a ProcessProfile, and have _read_params fill its fields
+  from one. The profile (electrodes/process.py) exists and is tested but has no
+  cockpit surface, so today it saves nobody any typing.
+- fet3/hall two-sided routing — the same trick as the fet2/fetn work already
+  shipped (each contact stripe crosses the flake, so a lead can leave the far
+  end; add it as an escalation after the one-sided pass, preserving behaviour).
+- "Units at the boundary" is the last untouched future-proofing item and the
+  largest; scope it before starting.
+Task #2 (richer slicing) is blocked on a design discussion; don't start it
+without the three answers noted in the summary.
 ```
