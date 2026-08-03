@@ -99,8 +99,7 @@ Last updated after the editor hotkeys (`fafb406`).
   current (new §6.9 Pad array, slicing in §6.8, the full hotkey table in §6.12, the Hall
   contact-separation note, and three new troubleshooting entries). Sections renumbered,
   6.9-6.12.
-- **Still open: a DEVELOPER/API manual**, if wanted — the option not taken above. Raw
-  material already exists in `CLAUDE.md` + module docstrings; organising, not research.
+- ~~Developer manual~~ — **done**: `docs/DEVELOPER.md` (contracts + extension recipes).
 - **The DRC has no cockpit surface.** `drc.check_device` is documented in the manual as
   a scripted-user tool because that is what it is today; if export gets gated on it (see
   below), §6.5 and §6.10 need updating to match.
@@ -138,9 +137,15 @@ Last updated after the editor hotkeys (`fafb406`).
 
 - `README.md` — install, launchers, CLI.
 - `docs/MANUAL.md` — operator manual (the GUI workflow).
-- `CLAUDE.md` — developer guide, environment traps, ratified decisions, gotchas.
+- `docs/DEVELOPER.md` — **how to change the code**: data contracts + recipes (add an etch
+  shape / a metal pattern / a GUI section / a check).
+- `CLAUDE.md` — **why it is like this**: environment traps, ratified decisions, gotchas.
 - `docs/resist_contrast.md` — resist-coated-chip detection design note.
 - `PROJECT_SUMMARY.md` — this file.
+
+> `CLAUDE.md` and `docs/DEVELOPER.md` split *why* from *how* on purpose, and neither
+> repeats the other's facts — duplicated docs drifting apart is this repo's recurring bug.
+> When you change a mechanism, change the one file that claims it.
 
 ---
 

@@ -2,7 +2,7 @@
 
 For the merged BeamXplorer cockpit + AutoDraw electrode engine, current version.
 This is the day-to-day operator guide; `README.md` covers install and the command
-line, and `CLAUDE.md` is for developers.
+line, and `docs/DEVELOPER.md` + `CLAUDE.md` are for developers.
 
 ---
 
