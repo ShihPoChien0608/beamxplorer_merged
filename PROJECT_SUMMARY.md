@@ -1,7 +1,7 @@
 # Project summary & handoff — BeamXplorer (merged)
 
 Status snapshot and the pending backlog, so any session can pick up cleanly.
-Last updated after the pad-array generator (`22708ee`).
+Last updated after the editor hotkeys (`fafb406`).
 
 ---
 
@@ -9,10 +9,9 @@ Last updated after the pad-array generator (`22708ee`).
 
 - **Repo:** `beamxplorer_merged` on GitHub `rn487801/beamxplorer_merged`.
 - **Branches:** `feat/find-targets-in-autodraw-tab` and `main` are kept identical.
-- **HEAD:** `22708ee` (pad-array generator). **`5fb904a` and earlier are pushed;
-  `22708ee` is pending a green full-suite run before push** (green = ~438 passed /
-  2 xfailed).
-- **Green baseline:** the last full suite ran clean at 438 passed, 2 xfailed
+- **HEAD:** `fafb406` (editor hotkeys). **Everything is pushed** — `feat` and `main`
+  are both at `fafb406` on origin, working tree clean.
+- **Green baseline:** the last full suite ran clean at 451 passed, 2 xfailed
   (~7–8 min). The 2 xfails are the known AutoDraw / QUEUE layout overflows at the
   980×680 minsize floor — expected, not regressions.
 
@@ -45,6 +44,8 @@ Last updated after the pad-array generator (`22708ee`).
 
 | Commit | What |
 |---|---|
+| `fafb406` | **Editor hotkeys** — Ctrl+S / Ctrl+O / Ctrl+E, Delete, +/- over the view (registry-driven, Help-documented). |
+| `1d889c1` | This handoff document. |
 | `22708ee` | **Pad-array generator** — `testpattern.pad_array` + AutoDraw "Pad Array" section (150 µm pads / 100 µm gap / 250 µm pitch), exports on the contact layer. |
 | `5fb904a` | **Slicing v1** — export one GDS file per device (`_devN.gds`) with local marks, for per-area local alignment. |
 | `e62ce58` | **Operator manual** (`docs/MANUAL.md`). |
@@ -88,9 +89,6 @@ Last updated after the pad-array generator (`22708ee`).
   convex proxy. Measure real `scan` reject reasons first to see if it's worth it.
 
 ### GUI
-- **Cheap hotkeys** — Ctrl+S save, Ctrl+Shift+S save-as, Ctrl+O open, Ctrl+E export,
-  Delete, +/− zoom. Small; register in `_canvas_keys` so the Help popup documents them.
-  Bind per-widget, never `bind_all` (WASD means stage-jog on CONTROL vs pan on AutoDraw).
 - **Ctrl+Z undo** — no undo model today; needs a snapshot stack (devices, pending
   target, in-place vertex drags, layer state). Scope separately from the cheap keys.
 - **`align_polys` persistence in `.adproj`** — the alignment layer exports to GDS but
@@ -138,19 +136,19 @@ Read PROJECT_SUMMARY.md and CLAUDE.md first. Key context:
 - Use the conda env `bx` for everything, NOT .venv (.venv is dead on this profile
   and must not be deleted): C:\Users\rn487\anaconda3\envs\bx\python.exe
 - Run tests with: $env:PYTHONIOENCODING="utf-8"; <bx python> -m pytest tests/ -q
-  (~7-8 min; expect ~438 passed / 2 xfailed — the 2 xfails are known layout floor
+  (~7-8 min; expect ~451 passed / 2 xfailed — the 2 xfails are known layout floor
   overflows). Do not run compileall while the suite runs.
 - The repo is on OneDrive and edited by more than one session — re-check
   git status/branch/HEAD before every commit, and never commit the nested
   beamxplorer_merged/ clone.
-- Branch feat/find-targets-in-autodraw-tab and main are kept identical. Commit as
-  rn487801@gmail.com; push feat, then fast-forward main and push it.
+- Branch feat/find-targets-in-autodraw-tab and main are kept identical, both at
+  HEAD fafb406 on origin (all pushed, tree clean). Commit as rn487801@gmail.com;
+  push feat, then fast-forward main (git branch -f main HEAD) and push it.
 
-First: confirm 22708ee (pad-array generator) is pushed on origin (it was green-gated).
-
-Then pick up the pending backlog in PROJECT_SUMMARY.md section 3. Suggested next:
-either (a) the cheap GUI hotkeys (Ctrl+S/O/E, Delete, +/-) — small and self-contained,
-or (b) fet3/hall two-sided routing — same pattern as the fet2/fetn work already done.
-Task #2 (richer slicing) is blocked on a design discussion; don't start it without
-the three answers noted in the summary.
+Pick up the pending backlog in PROJECT_SUMMARY.md section 3. Suggested next:
+fet3/hall two-sided routing — the same trick as the fet2/fetn two-sided work
+already shipped (each contact stripe crosses the flake, so a lead can leave the
+far end; add it as an escalation after the one-sided pass, preserving existing
+behaviour). Task #2 (richer slicing) is blocked on a design discussion; don't
+start it without the three answers noted in the summary.
 ```
