@@ -108,13 +108,14 @@ def _try_import_autodraw():
         from beamxplorer.electrodes import scan
         from beamxplorer.electrodes import census
         from beamxplorer.electrodes import hallbar
+        from beamxplorer.electrodes import testpattern
         from beamxplorer.electrodes.geometry import offset_polyline
     except Exception:
         return None
     mods = {"np": np, "Image": Image, "ad": ad, "project": project,
             "offset_polyline": offset_polyline, "gdsexport": gdsexport,
             "smartselect": smartselect, "scan": scan, "census": census,
-            "hallbar": hallbar,
+            "hallbar": hallbar, "testpattern": testpattern,
             "pipeline": pipeline, "pads": pads, "gen": gen, "io": io,
             # NOTE: no raw "detect_contact_pads" entry on purpose. Its min-area
             # gate is RELATIVE to the array handed to it, so calling it on a
@@ -361,6 +362,10 @@ class AutoDrawTab(Tab):
         # GDS layer 63 on export so the maskless-litho tool can register to the
         # real substrate. Image-derived, not device geometry -- kept separate.
         self._align_polys = []
+        # A standalone pad ARRAY (testpattern.pad_array) drawn as an overlay in
+        # full-frame px. Exported on the contact layer, so it lands with the
+        # device metal it is the landing grid for. Not a device, not detected pads.
+        self._pad_array = []
         self._route_queue = []      # candidates Route-all has yet to route
         self._routing_all = False   # a Route-all batch is in flight
         self._routed_all_n = 0      # device count that batch would reach if all ok
@@ -401,6 +406,7 @@ class AutoDrawTab(Tab):
         self._build_find(rbody)     # collapsed: whole-frame target scan
         self._build_calib(rbody)    # collapsed: measure a line -> set µm/px
         self._build_align(rbody)    # collapsed: image -> alignment layer (GDS 63)
+        self._build_padarray(rbody) # collapsed: a regular grid of contact pads
         self._build_scan()          # off-canvas state; opened via the Scan… button
         self._side_wheel()          # the column is built; give it a mouse wheel
         self._update_gate()         # panel starts at step 1, not falsely live
@@ -901,6 +907,95 @@ class AutoDrawTab(Tab):
             if len(pts) >= 6:
                 self.canvas.create_polygon(pts, outline=self._ALIGN_HI, fill="",
                                            width=1, tags="alignui")
+
+    # ------------------------------------------------------------- pad array
+
+    _PADARRAY_HI = "#C0A000"        # the generated pad grid on the canvas
+
+    def _build_padarray(self, parent):
+        """Lay down a regular grid of square contact pads -- the pre-patterned pad grid a
+        device routes to. Sizes are in µm and placed via the current scale, centred on the
+        view, so the grid lands on the substrate you are looking at. Exports on the contact
+        layer (7) with the device metal, via the shared engine routine
+        `testpattern.pad_array`."""
+        sec = self._collapsible(
+            parent, "Pad Array",
+            "A regular grid of contact pads (default 150 µm pads, 100 µm gaps)",
+            expanded=False)
+        sec.pack(fill="x", pady=(T.PAD_L, 0))
+        self._padarray_sec = sec
+        self._pa_rows = W.LabeledField(sec.body, "Rows", unit="", width=8, initial="3")
+        self._pa_rows.pack(fill="x")
+        self._pa_cols = W.LabeledField(sec.body, "Columns", unit="", width=8, initial="3")
+        self._pa_cols.pack(fill="x")
+        self._pa_pad = W.LabeledField(sec.body, "Pad size", unit="µm", width=8, initial="150")
+        self._pa_pad.pack(fill="x")
+        self._pa_gap = W.LabeledField(sec.body, "Gap", unit="µm", width=8, initial="100")
+        self._pa_gap.pack(fill="x")
+        brow = ttk.Frame(sec.body, style="Card.TFrame")
+        brow.pack(fill="x", pady=(T.PAD_S, 0))
+        ttk.Button(brow, text="Generate array", style="Accent.TButton",
+                   command=self._gen_padarray).pack(side="left")
+        ttk.Button(brow, text="Clear", style="TButton",
+                   command=self._clear_padarray).pack(side="left", padx=(T.PAD, 0))
+        self._pa_lbl = ttk.Label(sec.body, text="No pad array yet.",
+                                 style="Muted.TLabel", wraplength=240, justify="left")
+        self._pa_lbl.pack(anchor="w", pady=(T.PAD_S, 0))
+
+    def _gen_padarray(self):
+        """Build the pad grid (µm -> px via the scale), centred on the current view."""
+        tp = self._mods.get("testpattern")
+        if tp is None:
+            self._set_status("Pad array unavailable in this build", T.AMBER)
+            return
+        np = self._mods["np"]
+        try:
+            rows = int(float(self._pa_rows.get() or 0))
+            cols = int(float(self._pa_cols.get() or 0))
+            pad_um = float(self._pa_pad.get() or 0)
+            gap_um = float(self._pa_gap.get() or 0)
+        except ValueError:
+            self._set_status("Pad array: rows/cols/size/gap must be numbers", T.RED)
+            return
+        if rows < 1 or cols < 1 or pad_um <= 0:
+            self._set_status("Pad array: need >=1 row/column and a pad size", T.AMBER)
+            return
+        ppu = self._ppu()
+        if self._view is not None:
+            cx = (self._view[0] + self._view[2]) / 2.0
+            cy = (self._view[1] + self._view[3]) / 2.0
+        elif self._img is not None:
+            h, w = self._img.shape[:2]
+            cx, cy = w / 2.0, h / 2.0
+        else:
+            cx = cy = 0.0
+        self._pad_array = [np.asarray(p, float) for p in tp.pad_array(
+            rows, cols, pad=pad_um * ppu, gap=gap_um * ppu,
+            origin=(cx, cy), centered=True)]
+        self._repaint()
+        self._pa_lbl.configure(
+            text=(f"{rows}x{cols} = {len(self._pad_array)} pads, {pad_um:g} µm on a "
+                  f"{pad_um + gap_um:g} µm pitch. Exports on the contact layer."),
+            foreground=T.INK_SECONDARY)
+        self._set_status(f"Pad array: {len(self._pad_array)} pads "
+                         f"({rows}x{cols})", T.GREEN)
+
+    def _clear_padarray(self):
+        self._pad_array = []
+        self._repaint()
+        self._pa_lbl.configure(text="No pad array yet.", foreground=T.MUTED)
+        self._set_status("Pad array cleared", T.MUTED)
+
+    def _draw_padarray(self):
+        """The generated pad grid on the canvas. Tagged 'paui', a non-device overlay."""
+        t = self._img_to_canvas
+        for poly in self._pad_array:
+            pts = []
+            for vx, vy in poly:
+                pts += list(t(float(vx), float(vy)))
+            if len(pts) >= 6:
+                self.canvas.create_polygon(pts, outline=self._PADARRAY_HI, fill="",
+                                           width=1, tags="paui")
 
     def _do_find(self):
         """Scan the loaded frame for candidate targets. Off the Tk thread: a big
@@ -2110,10 +2205,10 @@ class AutoDrawTab(Tab):
         return lm
 
     def _export_gds(self):
-        """Write the placed devices (and any alignment layer) to a layered GDS."""
-        if not self._devices and not self._align_polys:
-            self.bridge.log("Nothing to export — route a device or generate an "
-                            "alignment layer first", "warn")
+        """Write the placed devices (and any alignment layer / pad array) to a layered GDS."""
+        if not self._devices and not self._align_polys and not self._pad_array:
+            self.bridge.log("Nothing to export — route a device, generate an alignment "
+                            "layer, or generate a pad array first", "warn")
             self._set_status("Nothing to export", T.AMBER)
             return
         try:
@@ -2137,6 +2232,18 @@ class AutoDrawTab(Tab):
             return
         gx = self._mods["gdsexport"]
         sets = [self._device_geom(d["res"]) for d in self._devices]
+        # A generated pad ARRAY rides the pad (== contact) layer as its own set, so it
+        # exports as metal alongside the devices it is the landing grid for.
+        if self._pad_array:
+            np = self._mods["np"]
+            bboxes = []
+            for poly in self._pad_array:
+                a = np.asarray(poly, float)
+                mn = a.min(0); mx = a.max(0)
+                bboxes.append((float(mn[0]), float(mn[1]),
+                               float(mx[0] - mn[0]), float(mx[1] - mn[1])))
+            sets = sets + [{"pads": bboxes, "contacts": [], "leads": [], "channel": [],
+                            "etch": [], "exposure": [], "detected": []}]
         # Targets ride the reference 'material' layer only if that layer is on
         # — it is a drawing aid, not metal, so it is opt-out.
         tgt_layer = self._layer("target")
@@ -2335,6 +2442,8 @@ class AutoDrawTab(Tab):
             self._draw_overlays(dev["res"])
         if self._align_polys:               # image-derived alignment outlines
             self._draw_align()
+        if self._pad_array:                 # the generated contact-pad grid
+            self._draw_padarray()
         if self._candidates:                # found-but-not-yet-routed outlines
             self._draw_candidates()
         if self._pending is not None:       # the target + its corner handles

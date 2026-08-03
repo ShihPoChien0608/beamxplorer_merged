@@ -115,6 +115,7 @@ def tab(cockpit):
     t._pending = None
     t._candidates = []
     t._align_polys = []
+    t._pad_array = []
     t._route_queue = []
     t._routing_all = False
     t._tdrag = None
@@ -136,6 +137,9 @@ def tab(cockpit):
     t._one_step_var.set(False)          # two-step is the default
     t._find_sec.set_open(False)
     t._align_sec.set_open(False)
+    t._padarray_sec.set_open(False)
+    t._pa_rows.set("3"); t._pa_cols.set("3")
+    t._pa_pad.set("150"); t._pa_gap.set("100")
     t._align_thresh.set("")
     t._align_bright.set(True)
     t._align_view_only.set(False)
@@ -840,6 +844,39 @@ def test_slicing_off_writes_a_single_file(tab, cockpit, monkeypatch, tmp_path):
     _pump(root, lambda: done, what="single gds export")
     path, _counts = done[0]
     assert not isinstance(path, (list, tuple)) and out.exists()
+
+
+def test_pad_array_generates_and_exports_on_the_contact_layer(tab, cockpit, monkeypatch,
+                                                              tmp_path):
+    """A generated pad grid draws as an overlay and exports on the contact layer (7) --
+    even with no device (it is the landing grid a device would route to)."""
+    app, root = cockpit
+    tab._img = np.zeros((400, 400), np.uint8)
+    tab._view = [0.0, 0.0, 400.0, 400.0]
+    tab._upp.set("0.5")                                  # 2 px/µm
+    tab._pa_rows.set("2"); tab._pa_cols.set("3")
+    tab._pa_pad.set("150"); tab._pa_gap.set("100")
+    tab._gen_padarray()
+    assert len(tab._pad_array) == 6
+
+    out = tmp_path / "pads.gds"
+    _no_dialogs(tab, monkeypatch, out)
+    tab._devices = []                                    # pad-array-only export
+    done = []
+    monkeypatch.setattr(tab, "_exported", lambda r: done.append(r))
+    tab._export_gds()
+    _pump(root, lambda: done, what="pad array export")
+    layers = {rec[0] for rec in gx.read_gds(str(out))}
+    assert 7 in layers, f"the pad array must export on the contact layer 7: {layers}"
+
+
+def test_clear_pad_array_empties_it(tab):
+    tab._img = np.zeros((400, 400), np.uint8)
+    tab._view = [0.0, 0.0, 400.0, 400.0]
+    tab._gen_padarray()
+    assert tab._pad_array
+    tab._clear_padarray()
+    assert tab._pad_array == []
 
 
 def test_pad_overlay_merges_onto_the_contact_layer(tab, cockpit, monkeypatch, tmp_path):

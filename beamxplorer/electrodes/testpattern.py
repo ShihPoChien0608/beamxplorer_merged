@@ -401,6 +401,32 @@ def align_cross(cx, cy, *, size=60.0, width=5.0):
             _rect(cx - width / 2.0, cy - size / 2.0, width, size)]
 
 
+def pad_array(rows, cols, *, pad=150.0, gap=100.0, pitch=None, origin=(0.0, 0.0),
+              centered=False):
+    """A rectangular grid of square contact pads -- the pre-patterned pad grid that devices
+    route to.
+
+    ``pad`` is the pad side and ``gap`` the edge-to-edge spacing, so the centre-to-centre
+    ``pitch`` is ``pad + gap`` (150 + 100 = 250 by default) unless ``pitch`` is given directly.
+    ``origin`` places the array; by default it is the bottom-left corner of the whole grid, or
+    the grid's CENTRE when ``centered`` is True. Units are the caller's -- um for a GDS write,
+    px for a canvas overlay -- since the function only adds and multiplies them.
+
+    Returns a list of ``Nx2`` square polygons in row-major order (row 0 first), ``rows*cols``
+    of them."""
+    rows = int(rows); cols = int(cols)
+    if rows < 1 or cols < 1:
+        return []
+    pad = float(pad)
+    p = float(pitch) if pitch is not None else pad + float(gap)
+    ox, oy = float(origin[0]), float(origin[1])
+    if centered:                                    # origin = centre of the grid's extent
+        ox -= ((cols - 1) * p + pad) / 2.0
+        oy -= ((rows - 1) * p + pad) / 2.0
+    return [_rect(ox + c * p, oy + r * p, pad, pad)
+            for r in range(rows) for c in range(cols)]
+
+
 def _stack(sections, *, header_h=26.0, gap=110.0):
     """Stack labelled sections vertically. ``sections`` = list of (title, polys). Each section is
     normalized to its own (0,0), a header is placed at its base, content above it. Returns all
