@@ -199,8 +199,9 @@ contact pad for each terminal, widening toward the pad.
 - **Shorted terminals are refused, not drawn.** Where two contacts of the same device
   would meet inside the flake, the pattern is refused instead of routed — a device whose
   terminals are already connected exports and fabricates perfectly happily, and you only
-  find out at the probe station. (Scripted users: `beamxplorer.electrodes.drc.check_device`
-  runs the same check over any generated device. It is not a cockpit button yet.)
+  find out at the probe station. Anything that slips through anyway is caught by the check
+  at export (§6.10). (Scripted users: `beamxplorer.electrodes.drc.check_device` runs the
+  same check over any generated device.)
 - **Force** — if a clean route cannot be found, Force emits a best-effort route (leads
   may touch) for you to hand-correct. It keeps trying, at wider bend angles, right up
   to the timeout.
@@ -278,6 +279,16 @@ one of the four middle pads, and your existing array is left untouched.
 - **Export GDS** (in the Run Strip) — writes a layered GDS of every placed device,
   plus the alignment layer if you made one. You can export the alignment layer alone,
   with no device.
+- **The shorted-terminal check runs first.** If any device has terminals that are already
+  connected to each other, you get a warning listing them before anything is written, and
+  you choose whether to continue. It warns rather than blocks, because **Force** routes
+  deliberately produce touching leads for you to hand-correct. A clean design is never
+  interrupted.
+- **A terminal map is written next to the GDS** as `<name>.terminals.json`: one record per
+  terminal with its role (`I+`, `V1-`, …, where known), the pad it lands on, and absolute
+  µm coordinates. Keep it with the GDS — it is what tells you, at the probe station weeks
+  later, which of eight identical pads is the current source. Devices are numbered in the
+  same order as the sliced files, so device 3 here is `<name>_dev3.gds` there.
 - **Save project… / Open project…** — a `.adproj` stores the whole session (frame,
   devices, hand edits, scale). **Loading a project redraws the saved geometry; it
   never re-routes**, so your corrections come back exactly as you left them.

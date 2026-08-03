@@ -110,14 +110,33 @@ Last updated after the editor hotkeys (`fafb406`).
   sliced file; may prefer it as a single shared base layer.
 - ~~Omit cells / no centre pad~~ — **done** (`7a724c5`): `skip` + `skip_center`.
 
-### DRC follow-ups (from this session)
-- **Gate EXPORT on `drc.check_device`.** The module and its cross-pattern invariant test
-  exist; nothing blocks a shorted device from being written to GDS yet. Export is the
-  irreversible step, so it is the natural place for the last honest check.
+### DRC / terminal map follow-ups
+- ~~Gate EXPORT on `drc.check_device`~~ — **done**: warns + asks at export, does not block
+  (Force deliberately emits touching leads).
+- ~~Terminal roles~~ — **done**: results carry `roles`; the etched fitters' existing
+  `current`/`voltage` tags were being computed and discarded, and `_gen_hall` now names its
+  six. Violations still say "terminals 1/2" — wiring `roles` INTO the violation text is a
+  cheap follow-up.
+- ~~Terminal map sidecar~~ — **done**: `<name>.terminals.json` beside the GDS.
 - **Min-gap clearance from a process profile.** `check_device(clearance=...)` takes the
-  lift-off min-gap but every caller passes the 0.0 default (hard shorts only).
-- **Terminal roles.** Violations say "terminals 1/2 shorted" because the engine has no
-  concept of I+/I-/V1+; naming them would make both the DRC and a netlist export readable.
+  lift-off min-gap but every caller passes the 0.0 default (hard shorts only). Needs the
+  process profile below to have somewhere to read the real number from.
+- **Sidecar for the sliced case.** `write_terminal_map` is called once with the parent
+  path; a per-slice `_devN.terminals.json` may be more useful when `slice_devices` is on.
+- **`site` is always null.** `build_terminal_map` accepts a `site=` but the GUI does not
+  pass one; wiring `coordmap`'s chip-relative site id in is what makes a device findable
+  after the sample is unmounted.
+
+### Remaining future-proofing (proposed, NOT started)
+- **Golden-geometry corpus.** Hash generated polys per (pattern, triangle) over a fixed
+  corpus. The Hall fix changed geometry for every hall device and nothing noticed either
+  way; a golden hash flags that on the day it happens and makes MATLAB-parity ports
+  checkable instead of arguable.
+- **`ProcessProfile` in µm.** Min feature, min gap, pad size/pitch, overhang are scattered
+  kwargs + GUI fields. One profile resolved once to px would let 405 nm lift-off and e-beam
+  be swapped without hunting constants — and it is what the DRC needs as input.
+- **Units at the boundary.** px vs µm is convention-only today. A consistent `_um`/`_px`
+  suffix rule (or a typed quantity) would prevent a µm value reaching a px API.
 
 ### Polish
 - **rect_bar GUI defaults to 4-terminal** (shared "N electrodes" field defaults to 4);

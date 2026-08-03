@@ -66,9 +66,20 @@ separate layer (`autodraw.py`, `gdsexport.py`).
 | `contacts` | The electrode pads ON the flake, one per terminal. |
 | `leads` | The routed wire from each contact out to its pad. |
 | `pads` | The pad landing rectangles, **inflated** by `overhang_px`. |
+| `roles` | What each terminal *is* (`"I+"`, `"V1-"`, `"I1"`…), or `None` where unknown. |
 | `used` | Indices into the caller's `pads` list, one per terminal. |
 | `etch` | Etch polygons (empty for the plain metal patterns). |
 | `msg` | `""` on success; the refusal reason otherwise. |
+
+> **`pads` is overloaded, and the two meanings are not interchangeable.** In this dict it
+> is the landing *rectangles*. On the cockpit's per-device namespace, `pads` is the list of
+> detected `Pad` **objects** and the rectangles live in `padrects`. Use
+> `drc.pad_rects(result)`, which resolves it by form — reading `pads` off a namespace hands
+> geometry code a `Pad` and dies deep inside a `float()`.
+
+Fill `roles` only where the generator genuinely knows: the etched fitters tag each contact
+`current`/`voltage`, and `_gen_hall` knows its own six terminals. Emit `None` rather than a
+guess — a role is read at the probe station, months later, against a fabricated chip.
 
 **These four lists are index-aligned:** `contacts[i]`, `leads[i]`, `pads[i]` and `used[i]`
 are all terminal `i`. Everything downstream relies on it — `drc.py` exempts same-index
@@ -178,6 +189,11 @@ The checks are deliberately separate from the code they police:
 | Pattern registry | `recognize._check_pattern_registry` | The GUI and engine disagreeing about patterns. |
 | Device DRC | `electrodes/drc.py` | A device shorting its own terminals. |
 | Layout budget | `tests/test_gui_layout.py` | A tab that silently does not fit. |
+
+The DRC runs in three places: inside `_gen_hall` (refuse before routing), inside
+`recognize._diagnose_collisions` (explain a failure), and at **GDS export**, which warns
+and asks rather than blocking — `Force` deliberately emits touching leads, so a hard
+refusal there would train people to route around the check.
 
 `drc.check_device(result, clearance=0.0)` is pure geometry over a §2.2 dict and returns
 `Violation(kind, i, j, point, desc)` records. Pass the process min-gap as `clearance` to ask

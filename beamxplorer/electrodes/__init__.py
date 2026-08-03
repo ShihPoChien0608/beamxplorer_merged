@@ -64,6 +64,9 @@ from .assign import Assignment, Edge, assign_electrodes
 # generate_electrode_polys result -- the check that was missing when _gen_hall shipped six
 # galvanically-connected terminals for months.
 from .drc import Violation, check_device, format_violations, has_shorts
+# Which physical pad is which terminal, in microns -- the sidecar that keeps a
+# fabricated chip readable once the micrograph is closed.
+from .terminalmap import build_terminal_map, sidecar_path, write_terminal_map
 from .geometry import (arc_chamfer, line_segment_intersect, offset_polyline,
                        order_ccw, pad_perp_entry, polygons_overlap)
 from .pads import Pad, detect_contact_pads
@@ -114,4 +117,6 @@ __all__ = [
     "pad_perp_entry", "polygons_overlap", "order_ccw",
     # device-level DRC (shorted terminals)
     "check_device", "has_shorts", "format_violations", "Violation",
+    # terminal map sidecar
+    "build_terminal_map", "write_terminal_map", "sidecar_path",
 ]

@@ -77,6 +77,19 @@ def test_none_and_degenerate_polygons_are_skipped_not_crashed():
     assert all(v.i != v.j for v in vs)
 
 
+def test_pad_rects_resolves_the_overloaded_pads_name():
+    """`pads` means different things in the two forms, and they are not interchangeable:
+    the engine dict holds landing RECTANGLES there, while the cockpit's namespace holds
+    detected Pad OBJECTS and keeps the rectangles in `padrects`. Preferring "pads" on a
+    namespace hands geometry code a Pad and dies deep inside a float()."""
+    from types import SimpleNamespace
+
+    assert drc.pad_rects({"pads": [(1.0, 2.0, 3.0, 4.0)]}) == [(1.0, 2.0, 3.0, 4.0)]
+    ns = SimpleNamespace(pads=[SimpleNamespace(bbox=(9.0, 9.0, 1.0, 1.0))],
+                         padrects=[(5.0, 6.0, 7.0, 8.0)])
+    assert drc.pad_rects(ns) == [(5.0, 6.0, 7.0, 8.0)], "namespace must prefer padrects"
+
+
 def test_clearance_catches_shapes_too_close_to_lift_off():
     """Disjoint polygons still merge if they are closer than the process can resolve."""
     r = {"contacts": [_sq(0, 0), _sq(14, 0)], "leads": [_sq(0, 0), _sq(14, 0)]}

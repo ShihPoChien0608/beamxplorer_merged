@@ -109,13 +109,16 @@ def _try_import_autodraw():
         from beamxplorer.electrodes import census
         from beamxplorer.electrodes import hallbar
         from beamxplorer.electrodes import testpattern
+        from beamxplorer.electrodes import drc
+        from beamxplorer.electrodes import terminalmap
         from beamxplorer.electrodes.geometry import offset_polyline
     except Exception:
         return None
     mods = {"np": np, "Image": Image, "ad": ad, "project": project,
             "offset_polyline": offset_polyline, "gdsexport": gdsexport,
             "smartselect": smartselect, "scan": scan, "census": census,
-            "hallbar": hallbar, "testpattern": testpattern,
+            "hallbar": hallbar, "testpattern": testpattern, "drc": drc,
+            "terminalmap": terminalmap,
             "pipeline": pipeline, "pads": pads, "gen": gen, "io": io,
             # NOTE: no raw "detect_contact_pads" entry on purpose. Its min-area
             # gate is RELATIVE to the array handed to it, so calling it on a
@@ -2266,6 +2269,47 @@ class AutoDrawTab(Tab):
             lm[lay["gds"]]["layer"] = n
         return lm
 
+    def _confirm_drc(self):
+        """Last gate before the irreversible step: does any device short its own terminals?
+
+        Export is where a design stops being editable and starts being fabricated, so it is
+        the right place for the final check -- a shorted device routes, exports and
+        fabricates without complaint, and you discover it at the probe station with the
+        sample already processed.
+
+        This WARNS, it does not block. ``Force`` deliberately emits a best-effort route
+        whose leads may touch, for the operator to hand-correct; a hard refusal here would
+        break that workflow and train people to route around the check. So the operator is
+        told exactly what is shorted and chooses. Returns True to continue exporting.
+        """
+        drc = self._mods.get("drc")
+        if drc is None or not self._devices:
+            return True
+        findings, forced = [], False
+        for i, d in enumerate(self._devices):
+            try:
+                vs = drc.check_device(d["res"])
+            except Exception:               # a checker fault must never block an export
+                continue
+            if vs:
+                forced = forced or bool(d.get("forced"))
+                findings.append((i + 1, vs))
+        if not findings:
+            return True
+        for n, vs in findings:
+            self.bridge.log(f"DRC device {n}: {drc.format_violations(vs)}", "warn")
+        total = sum(len(vs) for _, vs in findings)
+        lines = [f"device {n}: {v.desc}" for n, vs in findings for v in vs[:3]]
+        if forced:
+            lines.append("(a forced route was used -- touching leads may be intended)")
+        self._set_status(f"DRC: {len(findings)} device(s) with shorted terminals", T.RED)
+        return W.confirm(
+            self, "Shorted terminals",
+            f"{total} short(s) across {len(findings)} device(s). A device whose terminals "
+            f"are already connected will measure the metal, not the flake.",
+            detail_lines=lines, ok_text="Export anyway", cancel_text="Go back",
+            danger=True)
+
     def _export_gds(self):
         """Write the placed devices (and any alignment layer / pad array) to a layered GDS."""
         if not self._devices and not self._align_polys and not self._pad_array:
@@ -2282,6 +2326,8 @@ class AutoDrawTab(Tab):
         ppu = self._ppu()
         if not ppu or ppu <= 0:
             self._set_status("Set a valid µm/px scale first", T.AMBER)
+            return
+        if not self._confirm_drc():
             return
         init = os.path.splitext(self._proj_path or self._img_path
                                 or "devices")[0] + ".gds"
@@ -2320,11 +2366,25 @@ class AutoDrawTab(Tab):
         slice_devices = bool(self._slice_var.get()) and bool(self._devices)
         self._set_status("Writing GDS…", T.AMBER)
 
+        devices = list(self._devices)
+        tm = self._mods.get("terminalmap")
+
         def build():
-            return gx.export_gds(path, sets, ppu, targets=targets,
-                                 align_polys=align_polys, align_marks=align_marks,
-                                 slice_devices=slice_devices,
-                                 layer_map=lm, cell_name="AUTODRAW")
+            out = gx.export_gds(path, sets, ppu, targets=targets,
+                                align_polys=align_polys, align_marks=align_marks,
+                                slice_devices=slice_devices,
+                                layer_map=lm, cell_name="AUTODRAW")
+            # The terminal map travels WITH the GDS: which pad is I+, which is V1-, in
+            # microns. Without it that mapping exists only in the operator's head, and it
+            # is read weeks later at a probe station with the chip already fabricated.
+            # A sidecar failure must never lose the GDS that was just written.
+            if tm is not None:
+                try:
+                    self._sidecar = tm.write_terminal_map(path, devices, ppu)
+                except Exception as exc:            # noqa: BLE001 - reported, not fatal
+                    self._sidecar = None
+                    self.bridge.log(f"Terminal map not written: {exc}", "warn")
+            return out
 
         self.bridge.run_compute(build, on_done=self._exported,
                                 on_error=self._export_failed)
@@ -2341,6 +2401,8 @@ class AutoDrawTab(Tab):
         else:
             self._set_status(f"Exported GDS — {summary}", T.GREEN)
             self.bridge.log(f"Exported GDS ({summary}) -> {paths}")
+        if getattr(self, "_sidecar", None):
+            self.bridge.log(f"Terminal map -> {self._sidecar}")
 
     def _export_failed(self, msg):
         self._set_status("GDS export failed", T.RED)

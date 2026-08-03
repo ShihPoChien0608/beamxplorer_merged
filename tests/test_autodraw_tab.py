@@ -904,6 +904,101 @@ def test_pad_array_omit_centre_on_an_even_grid_refuses_and_keeps_the_old_array(t
     assert said and "centre" in said[-1].lower()
 
 
+# ------------------------------------------------------------------- DRC gate
+
+def _short_the_device(tab, dev):
+    """Give the device a second terminal whose contact sits on top of the first -- the
+    reduced form of the Hall failure, two terminals fused into one piece of metal."""
+    res = dev["res"]
+    res.contacts = list(res.contacts) + [np.asarray(res.contacts[0], float).copy()]
+    res.leads = list(res.leads) + [_sq(70, 70)]
+    tab._rebuild_polys(res)
+    tab._rebuild_obst(dev)
+    tab._design_polys_px = tab._all_design_polys()
+
+
+def test_export_warns_before_writing_a_device_with_shorted_terminals(tab, cockpit,
+                                                                     monkeypatch, tmp_path):
+    """Export is the irreversible step, so it is the last place to catch a short."""
+    app, root = cockpit
+    out = tmp_path / "shorted.gds"
+    asked = _no_dialogs(tab, monkeypatch, out, confirm=False)   # operator says "Go back"
+    dev = _place(tab)
+    _short_the_device(tab, dev)
+    done = []
+    monkeypatch.setattr(tab, "_exported", lambda r: done.append(r))
+    tab._export_gds()
+    assert asked, "a shorted device must raise a confirmation, not export silently"
+    assert not out.exists(), "declining the warning must not write the GDS"
+    assert not done
+
+
+def test_export_proceeds_when_the_operator_accepts_the_short(tab, cockpit, monkeypatch,
+                                                             tmp_path):
+    """It warns, it does not block: Force deliberately emits touching leads, so refusing
+    outright would break that workflow."""
+    app, root = cockpit
+    out = tmp_path / "anyway.gds"
+    _no_dialogs(tab, monkeypatch, out, confirm=True)            # "Export anyway"
+    dev = _place(tab)
+    _short_the_device(tab, dev)
+    done = []
+    monkeypatch.setattr(tab, "_exported", lambda r: done.append(r))
+    tab._export_gds()
+    _pump(root, lambda: done, what="export after accepting the DRC warning")
+    assert out.exists()
+
+
+def test_a_clean_device_exports_with_no_drc_prompt(tab, cockpit, monkeypatch, tmp_path):
+    """The gate must be silent on good designs, or it trains people to click through it."""
+    app, root = cockpit
+    out = tmp_path / "clean.gds"
+    asked = _no_dialogs(tab, monkeypatch, out, confirm=True)
+    _place(tab)
+    done = []
+    monkeypatch.setattr(tab, "_exported", lambda r: done.append(r))
+    tab._export_gds()
+    _pump(root, lambda: done, what="clean export")
+    assert not asked, f"a clean device must not prompt: {asked}"
+    assert out.exists()
+
+
+def test_export_writes_the_terminal_map_beside_the_gds(tab, cockpit, monkeypatch, tmp_path):
+    """The map travels with the GDS -- without it, which pad is which lives only in the
+    operator's head, and it is read weeks later at a probe station."""
+    import json
+    app, root = cockpit
+    out = tmp_path / "withmap.gds"
+    _no_dialogs(tab, monkeypatch, out)
+    _place(tab)
+    done = []
+    monkeypatch.setattr(tab, "_exported", lambda r: done.append(r))
+    tab._export_gds()
+    _pump(root, lambda: done, what="export with terminal map")
+    side = tmp_path / "withmap.terminals.json"
+    assert side.exists(), "no terminal map written next to the GDS"
+    doc = json.loads(side.read_text(encoding="utf-8"))
+    assert doc["devices"] == 1 and len(doc["terminals"]) == 1
+    assert doc["terminals"][0]["contact_um"] is not None
+
+
+def test_a_terminal_map_failure_does_not_lose_the_gds(tab, cockpit, monkeypatch, tmp_path):
+    """The sidecar is a convenience; the GDS is the deliverable. A broken map must never
+    take the export down with it."""
+    app, root = cockpit
+    out = tmp_path / "stillwritten.gds"
+    _no_dialogs(tab, monkeypatch, out)
+    _place(tab)
+    boom = tab._mods["terminalmap"]
+    monkeypatch.setattr(boom, "write_terminal_map",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("nope")))
+    done = []
+    monkeypatch.setattr(tab, "_exported", lambda r: done.append(r))
+    tab._export_gds()
+    _pump(root, lambda: done, what="export despite a broken terminal map")
+    assert out.exists(), "the GDS must still be written"
+
+
 def test_clear_pad_array_empties_it(tab):
     tab._img = np.zeros((400, 400), np.uint8)
     tab._view = [0.0, 0.0, 400.0, 400.0]

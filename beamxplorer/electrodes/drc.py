@@ -47,7 +47,8 @@ import numpy as np
 
 from .geometry import polygons_overlap
 
-__all__ = ["Violation", "check_device", "has_shorts", "format_violations"]
+__all__ = ["Violation", "check_device", "has_shorts", "format_violations",
+           "device_field", "pad_rects"]
 
 
 class Violation(NamedTuple):
@@ -102,11 +103,41 @@ def _pairs(polys: Sequence, kind: str, clearance: float, label: str) -> List[Vio
     return out
 
 
+def device_field(result, *names):
+    """One field of a device, however the caller happens to hold it.
+
+    The engine returns a dict (``pads``); the cockpit keeps the same geometry on a
+    SimpleNamespace and calls that field ``padrects``. Accepting both means the GUI can run
+    the identical check on the identical data instead of a near-copy that drifts."""
+    for name in names:
+        if isinstance(result, dict):
+            if name in result:
+                return result[name]
+        elif hasattr(result, name):
+            return getattr(result, name)
+    return None
+
+
+def pad_rects(result):
+    """The pad LANDING RECTANGLES, whichever form the caller holds.
+
+    ``pads`` is overloaded and the two meanings are not interchangeable: in the engine's
+    result dict it is the landing rectangles, but on the cockpit's per-device namespace it
+    is the list of detected ``Pad`` OBJECTS and the rectangles live in ``padrects``. So the
+    lookup order has to depend on the form -- asking for "pads" first on a namespace hands
+    geometry code a ``Pad`` instead of a rectangle, which fails deep inside a float().
+    """
+    if isinstance(result, dict):
+        return device_field(result, "pads", "padrects")
+    return device_field(result, "padrects", "pads")
+
+
 def check_device(result, *, clearance: float = 0.0,
                  check_pads: bool = False) -> List[Violation]:
     """Every way this device shorts itself, worst-first by family. Empty list == clean.
 
-    ``result`` is a ``generate_electrode_polys`` dict (``contacts`` / ``leads`` / ``pads``).
+    ``result`` is a ``generate_electrode_polys`` dict, or any object carrying the same
+    fields (the cockpit's per-device namespace works, ``padrects`` included).
     A result with no leads (a refusal) has nothing to check and returns ``[]`` -- an honest
     refusal is not a violation.
 
@@ -117,8 +148,8 @@ def check_device(result, *, clearance: float = 0.0,
     pitch. The un-inflated version of this question is answered better by
     ``recognize._diagnose_collisions``, which has the real detected pad boxes.
     """
-    contacts = list(result.get("contacts") or [])
-    leads = list(result.get("leads") or [])
+    contacts = list(device_field(result, "contacts") or [])
+    leads = list(device_field(result, "leads") or [])
     if not leads:                       # a refusal, or nothing built -- nothing to short
         return []
     clearance = float(clearance)
@@ -145,7 +176,7 @@ def check_device(result, *, clearance: float = 0.0,
                                      f"(terminals {i + 1}/{j + 1} shorted)"))
 
     if check_pads:
-        pads = list(result.get("pads") or [])
+        pads = list(pad_rects(result) or [])
         for i in range(len(leads)):
             a = _poly(leads[i])
             if a is None:

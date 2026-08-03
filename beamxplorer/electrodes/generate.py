@@ -1403,6 +1403,13 @@ def _gen_hall(v, pads, wire_px, gap_px, overhang_px, wide_mult, obstacles=None,
         inner = anchor - depth * np.asarray(outdir, float)
         contacts.append(offset_polyline(np.vstack([inner, anchor]), wire_w))
 
+    # Roles follow the order these are built in, which is the order they are returned in.
+    # The sign is GEOMETRIC, not electrical: '-' is the -axis end / the -transverse side,
+    # '+' the other. The tool does not choose which way current flows, but which SIDE a
+    # transverse probe sits on does set the sign of the Hall voltage, so the pair must stay
+    # distinguishable once the chip is off the stage.
+    roles = ["I-", "I+"] + [f"V{n}{s}" for n in range(1, len(frac) + 1) for s in ("+", "-")]
+
     add(cen + umin * axis, -axis, d_long)        # longitudinal ends (current)
     add(cen + umax * axis, axis, d_long)
     for f in frac:                               # transverse probes (Hall voltage)
@@ -1438,7 +1445,7 @@ def _gen_hall(v, pads, wire_px, gap_px, overhang_px, wide_mult, obstacles=None,
         return fail(msg)
     leads = _taper_leads(routes, wire_w, wide_half)
     return {"contacts": contacts, "leads": leads, "pads": pad_rects,
-            "used": used, "etch": [], "msg": ""}
+            "used": used, "roles": roles, "etch": [], "msg": ""}
 
 def _bbox_exposure(v, extra=(), margin=8.0):
     """A large-area etch EXPOSURE rectangle: the bounding box of ``v`` (plus any ``extra``
@@ -1698,6 +1705,19 @@ def _gen_etched(v, pads, wire_px, gap_px, overhang_px, wide_mult, obstacles=None
                 return fail(f"not enough well-placed pads for the {spec['label']} terminals "
                             f"(needs {len(anchors)})")
     used, specs, pad_rects, contacts = [], [], [], []
+    # The fitters already know what each contact IS -- 'current' at the bar ends, 'voltage'
+    # at each arm tip. That was computed and then thrown away here for years, so a caller
+    # holding a finished Hall bar could not tell which pad to source current into. Number
+    # each kind in the order the fitter emits them: I1, I2, V1, V2, ...
+    roles, _seen = [], {}
+    for cspec in g["contacts"]:
+        kind = cspec.get("kind")
+        if kind is None:
+            roles.append(None)
+            continue
+        letter = {"current": "I", "voltage": "V"}.get(kind, kind[:1].upper())
+        _seen[letter] = _seen.get(letter, 0) + 1
+        roles.append(f"{letter}{_seen[letter]}")
     for cspec, anchor, outdir, j in zip(g["contacts"], anchors, outdirs, asg):
         used.append(j)
         specs.append({"anchor": anchor, "outDir": outdir, "pad": pads[j]})
@@ -1748,6 +1768,7 @@ def _gen_etched(v, pads, wire_px, gap_px, overhang_px, wide_mult, obstacles=None
     # material so ONE exposure shapes the device AND clears the parallel connection.
     exposure = [_bbox_exposure(v, margin=max(8.0, 1.5 * W))]
     return {"contacts": contacts, "leads": leads, "pads": pad_rects, "used": used,
+            "roles": roles,
             "channel": channel, "exposure": exposure, "etch": [], "msg": ""}
 
 
@@ -2056,7 +2077,13 @@ def generate_electrode_polys(source, v, *, pattern="fet2", pad_thresh=0.85,
         if etch_around:                             # etch everything except the target
             exposure, channel = _etch_around_layers(v, res, margin=etch_margin_px,
                                                     keep_metal=etch_keep_metal)
+        # ``roles`` names what each terminal IS (I+/V1-/...), index-aligned with contacts.
+        # Only the generators that genuinely know fill it in; the rest report None per
+        # terminal rather than invent a name, because a wrong role is worse than no role --
+        # it is read at the probe station, months later, with the chip already fabricated.
+        roles = list(res.get("roles") or [None] * len(res["contacts"]))
         return {"contacts": res["contacts"], "leads": res["leads"], "pads": res["pads"],
+                "roles": roles,
                 "detected": detected, "etch": etch, "channel": channel,
                 "exposure": exposure,
                 "required_width": res.get("required_width"), "msg": res["msg"]}, ""
