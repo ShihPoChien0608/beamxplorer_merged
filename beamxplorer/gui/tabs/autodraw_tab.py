@@ -620,15 +620,58 @@ class AutoDrawTab(Tab):
         return [
             ("g", "G", "generate the picked target"),
             ("f", "F", "fit the view"),
+            ("plus", "+", "zoom in"),
+            ("minus", "-", "zoom out"),
             ("Return", "Enter", "close the drawn shape"),
+            ("Delete", "Del", "clear the current pick"),
+            ("Control-s", "Ctrl+S", "save the project"),
+            ("Control-o", "Ctrl+O", "open a project"),
+            ("Control-e", "Ctrl+E", "export GDS"),
             ("Escape", "Esc", "cancel drawing / measuring"),
         ]
 
     def _key_action(self, key):
         return {"g": self._reroute,
                 "f": self._fit_and_repaint,
+                "plus": lambda: self._zoom_view(0.8),
+                "minus": lambda: self._zoom_view(1.25),
                 "Return": self._finish_draw_key,
+                "Delete": self._delete_key,
+                "Control-s": self._save_project,
+                "Control-o": self._load_project,
+                "Control-e": self._export_gds,
                 "Escape": self._cancel_modes}.get(key)
+
+    def _delete_key(self, _e=None):
+        """Del over the view: clear the CURRENT pick (the fitted-but-not-committed target
+        and the click that made it). Deliberately does NOT remove committed devices -- there
+        is no undo, so that stays behind 'Clear all' and the right-click menu."""
+        if self._pending is None and self._last_click is None:
+            return
+        self._pending = None
+        self._last_click = None
+        self._last_tri = None
+        self._route_failed = False
+        self._repaint()
+        self._update_gate()
+        self._set_status("Cleared the current pick", T.MUTED)
+
+    def _zoom_view(self, factor):
+        """Keyboard zoom, anchored on the view CENTRE (the +/- twin of _wheel_zoom, which
+        anchors on the cursor). ``factor`` < 1 zooms in."""
+        if self._img is None:
+            return
+        x0, y0, x1, y1 = self._view
+        xd = (x0 + x1) / 2.0; yd = (y0 + y1) / 2.0
+        nx0 = xd + (x0 - xd) * factor; nx1 = xd + (x1 - xd) * factor
+        ny0 = yd + (y0 - yd) * factor; ny1 = yd + (y1 - yd) * factor
+        if (nx1 - nx0) < 8 or (ny1 - ny0) < 8:              # max zoom-in
+            return
+        h, w = self._img.shape[:2]
+        if (nx1 - nx0) > 8 * w and (ny1 - ny0) > 8 * h:     # too far out -> refit
+            self._fit_view(); self._repaint(); return
+        self._view = [nx0, ny0, nx1, ny1]
+        self._repaint()
 
     def _finish_draw_key(self, _e=None):
         """Enter / double-click. A no-op outside draw mode, so the key stays predictable."""
@@ -644,6 +687,13 @@ class AutoDrawTab(Tab):
     def _key_seqs(key):
         """Tk sequences for a registry key — both cases for a bare letter, so a
         stray Caps Lock does not make the key look broken."""
+        if key == "plus":                    # +, with or without Shift, and the numpad
+            return ["<plus>", "<equal>", "<KP_Add>"]
+        if key == "minus":
+            return ["<minus>", "<KP_Subtract>"]
+        if key.startswith("Control-") and len(key) == len("Control-") + 1:
+            c = key[-1]                       # bind both cases -> fires regardless of Shift
+            return [f"<Control-{c.lower()}>", f"<Control-{c.upper()}>"]
         if len(key) == 1:
             return [f"<Key-{key.lower()}>", f"<Key-{key.upper()}>"]
         return [f"<{key}>"]

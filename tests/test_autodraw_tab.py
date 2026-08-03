@@ -879,6 +879,56 @@ def test_clear_pad_array_empties_it(tab):
     assert tab._pad_array == []
 
 
+# ----------------------------------------------------------------- hotkeys
+
+def test_every_canvas_key_resolves_to_an_action_and_sequences(tab):
+    """The registry is the single source of truth for both the binding and the Help hint,
+    so every entry must resolve to a callable, at least one Tk sequence, and Help text."""
+    for key, label, what in tab._canvas_keys():
+        assert tab._key_action(key) is not None, f"{key} has no action"
+        assert tab._key_seqs(key), f"{key} has no key sequence"
+        assert label and what, f"{key} missing Help text"
+
+
+def test_ctrl_keys_bind_both_cases(tab):
+    """Ctrl+S must fire whether or not Shift / Caps is down."""
+    seqs = tab._key_seqs("Control-s")
+    assert "<Control-s>" in seqs and "<Control-S>" in seqs
+
+
+def test_plus_minus_cover_shift_and_numpad(tab):
+    assert set(tab._key_seqs("plus")) >= {"<plus>", "<equal>", "<KP_Add>"}
+    assert set(tab._key_seqs("minus")) >= {"<minus>", "<KP_Subtract>"}
+
+
+def test_the_new_hotkeys_are_documented(tab):
+    hint = tab._key_hint_text()
+    for token in ("Ctrl+S", "Ctrl+O", "Ctrl+E", "Del", "+", "-"):
+        assert token in hint, f"{token} missing from the Help hint"
+
+
+def test_zoom_key_zooms_about_the_centre_and_reverses(tab):
+    tab._img = np.zeros((200, 200), np.uint8)
+    tab._view = [0.0, 0.0, 200.0, 200.0]
+    before = tab._view[2] - tab._view[0]
+    tab._zoom_view(0.8)                                  # in
+    assert (tab._view[2] - tab._view[0]) < before
+    assert (tab._view[0] + tab._view[2]) / 2 == pytest.approx(100.0), "centre held"
+    tab._zoom_view(1.25)                                 # out -> back (0.8 * 1.25 == 1)
+    assert (tab._view[2] - tab._view[0]) == pytest.approx(before)
+
+
+def test_delete_clears_the_pick_but_not_committed_devices(tab):
+    dev = _device(tab, edited=False)
+    tab._devices = [dev]
+    tab._img = np.zeros((200, 200), np.uint8)
+    tab._pending = {"tri": np.asarray(_TRI, float), "outline": None, "click": (75.0, 70.0)}
+    tab._last_click = (75.0, 70.0)
+    tab._delete_key()
+    assert tab._pending is None and tab._last_click is None
+    assert tab._devices == [dev], "committed devices must survive Del (there is no undo)"
+
+
 def test_pad_overlay_merges_onto_the_contact_layer(tab, cockpit, monkeypatch, tmp_path):
     """The device metal is one single-metal lift-off deposition, so the pad landing rects
     export on the SAME GDS layer as the contacts (7), not a separate pad layer (was 2)."""
