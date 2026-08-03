@@ -55,6 +55,35 @@ def test_etched_shapes_report_current_vs_voltage():
     assert all(r and r.startswith("V") for r in roles[2:]), roles
 
 
+def test_role_names_never_collide_across_kinds():
+    """The fitters emit five kinds -- current, voltage, vdp, inner, outer. Only the first
+    two get the short I/V names; a first-letter fallback would label corbino's INNER
+    electrode "I1", identical to a Hall bar's CURRENT contact, and a cross's van-der-Pauw
+    contacts "V1..V4" as if they were voltage probes. Same string, different meaning, read
+    at a probe station against an already-fabricated chip."""
+    seen = {}
+    for pattern in ("hallbar", "corbino", "cross", "rect_bar", "ribbon"):
+        d = G.generate_electrode_polys(_Src(), _TRI, pattern=pattern, pads=[],
+                                       virtual_pads=True, **_KW)
+        if not d.get("leads"):
+            continue
+        for role in d["roles"]:
+            if role:
+                seen.setdefault(role, set()).add(pattern)
+
+    assert "I1" in seen, seen
+    # corbino's inner/outer must NOT masquerade as current contacts
+    d = G.generate_electrode_polys(_Src(), _TRI, pattern="corbino", pads=[],
+                                   virtual_pads=True, **_KW)
+    if d.get("leads"):
+        assert d["roles"] == ["inner1", "outer1"], d["roles"]
+    # the cross's contacts stay 'vdp', not 'V' -- in van der Pauw they carry current too
+    d = G.generate_electrode_polys(_Src(), _TRI, pattern="cross", pads=[],
+                                   virtual_pads=True, **_KW)
+    if d.get("leads"):
+        assert all(r.startswith("vdp") for r in d["roles"]), d["roles"]
+
+
 def test_a_plain_fet_reports_no_role_rather_than_inventing_one():
     """Two interchangeable contacts have no S/D distinction to report. A null role is
     honest; a guessed one gets believed at the probe station."""

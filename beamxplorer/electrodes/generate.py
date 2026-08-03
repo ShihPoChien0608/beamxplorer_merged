@@ -1715,9 +1715,16 @@ def _gen_etched(v, pads, wire_px, gap_px, overhang_px, wide_mult, obstacles=None
         if kind is None:
             roles.append(None)
             continue
-        letter = {"current": "I", "voltage": "V"}.get(kind, kind[:1].upper())
-        _seen[letter] = _seen.get(letter, 0) + 1
-        roles.append(f"{letter}{_seen[letter]}")
+        # Only 'current'/'voltage' get the short I/V names; every other kind keeps its own
+        # word. A first-letter fallback looks tidy and is a trap: the fitters also emit
+        # 'inner', 'outer' and 'vdp', so corbino's INNER electrode would come out "I1",
+        # identical to a Hall bar's CURRENT contact, and a cross's four van-der-Pauw
+        # contacts would read as "V1..V4" voltage probes when in vdP they carry current
+        # too. Same string, different meaning, read at a probe station against a chip that
+        # is already fabricated.
+        stem = {"current": "I", "voltage": "V"}.get(kind, kind)
+        _seen[stem] = _seen.get(stem, 0) + 1
+        roles.append(f"{stem}{_seen[stem]}")
     for cspec, anchor, outdir, j in zip(g["contacts"], anchors, outdirs, asg):
         used.append(j)
         specs.append({"anchor": anchor, "outDir": outdir, "pad": pads[j]})

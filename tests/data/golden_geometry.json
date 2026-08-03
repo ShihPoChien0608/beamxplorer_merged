@@ -1,0 +1,784 @@
+{
+  "corbino/elongated": {
+    "msg": "lead 1 would cross the Corbino disc channel (shorting it) - no pad reachable through the escape slot",
+    "ok": false
+  },
+  "corbino/equilateral": {
+    "bbox": [
+      2598.56,
+      1211.55,
+      2881.44,
+      4162.47
+    ],
+    "contacts": 2,
+    "leads": 2,
+    "ok": true,
+    "roles": [
+      "inner1",
+      "outer1"
+    ],
+    "sha": "a477fe8c5c38d22a",
+    "verts": 204
+  },
+  "corbino/right": {
+    "bbox": [
+      1962.51,
+      1423.38,
+      3227.15,
+      3749.5
+    ],
+    "contacts": 2,
+    "leads": 2,
+    "ok": true,
+    "roles": [
+      "inner1",
+      "outer1"
+    ],
+    "sha": "dccdf9abf4bb7338",
+    "verts": 204
+  },
+  "corbino/skewed": {
+    "bbox": [
+      2834.46,
+      1485.85,
+      2947.02,
+      3679.52
+    ],
+    "contacts": 2,
+    "leads": 2,
+    "ok": true,
+    "roles": [
+      "inner1",
+      "outer1"
+    ],
+    "sha": "e7dd50694f9d3b0a",
+    "verts": 204
+  },
+  "corbino/small": {
+    "bbox": [
+      2553.71,
+      1912.94,
+      2666.29,
+      3252.47
+    ],
+    "contacts": 2,
+    "leads": 2,
+    "ok": true,
+    "roles": [
+      "inner1",
+      "outer1"
+    ],
+    "sha": "9012060280096747",
+    "verts": 204
+  },
+  "cross/elongated": {
+    "bbox": [
+      1593.58,
+      1337.61,
+      4006.42,
+      3750.45
+    ],
+    "contacts": 4,
+    "leads": 4,
+    "ok": true,
+    "roles": [
+      "vdp1",
+      "vdp2",
+      "vdp3",
+      "vdp4"
+    ],
+    "sha": "d2ca606395bcac19",
+    "verts": 40
+  },
+  "cross/equilateral": {
+    "bbox": [
+      1246.75,
+      1145.31,
+      4233.25,
+      4131.81
+    ],
+    "contacts": 4,
+    "leads": 4,
+    "ok": true,
+    "roles": [
+      "vdp1",
+      "vdp2",
+      "vdp3",
+      "vdp4"
+    ],
+    "sha": "6f4f9233b72c4dd5",
+    "verts": 40
+  },
+  "cross/right": {
+    "bbox": [
+      1673.06,
+      1444.61,
+      3566.94,
+      3795.39
+    ],
+    "contacts": 4,
+    "leads": 4,
+    "ok": true,
+    "roles": [
+      "vdp1",
+      "vdp2",
+      "vdp3",
+      "vdp4"
+    ],
+    "sha": "e0d980c886fdf048",
+    "verts": 40
+  },
+  "cross/skewed": {
+    "bbox": [
+      1780.2,
+      1452.88,
+      4001.27,
+      3673.94
+    ],
+    "contacts": 4,
+    "leads": 4,
+    "ok": true,
+    "roles": [
+      "vdp1",
+      "vdp2",
+      "vdp3",
+      "vdp4"
+    ],
+    "sha": "e645275408e3eca0",
+    "verts": 40
+  },
+  "cross/small": {
+    "bbox": [
+      1926.54,
+      1879.96,
+      3293.46,
+      3246.88
+    ],
+    "contacts": 4,
+    "leads": 4,
+    "ok": true,
+    "roles": [
+      "vdp1",
+      "vdp2",
+      "vdp3",
+      "vdp4"
+    ],
+    "sha": "9bada19548e6ebfb",
+    "verts": 40
+  },
+  "fet2/elongated": {
+    "bbox": [
+      2332.47,
+      1317.81,
+      2825.05,
+      2603.5
+    ],
+    "contacts": 2,
+    "leads": 2,
+    "ok": true,
+    "roles": [
+      null,
+      null
+    ],
+    "sha": "b9cbab822a76c8b5",
+    "verts": 26
+  },
+  "fet2/equilateral": {
+    "bbox": [
+      2192.74,
+      1112.77,
+      2765.05,
+      2978.05
+    ],
+    "contacts": 2,
+    "leads": 2,
+    "ok": true,
+    "roles": [
+      null,
+      null
+    ],
+    "sha": "99a811c24370d5b3",
+    "verts": 26
+  },
+  "fet2/right": {
+    "bbox": [
+      2511.68,
+      2426.44,
+      3606.65,
+      3794.8
+    ],
+    "contacts": 2,
+    "leads": 2,
+    "ok": true,
+    "roles": [
+      null,
+      null
+    ],
+    "sha": "b8a5d62a432c1b44",
+    "verts": 36
+  },
+  "fet2/skewed": {
+    "bbox": [
+      2384.84,
+      1435.36,
+      2831.72,
+      2661.0
+    ],
+    "contacts": 2,
+    "leads": 2,
+    "ok": true,
+    "roles": [
+      null,
+      null
+    ],
+    "sha": "0e49c40fe66ee111",
+    "verts": 26
+  },
+  "fet2/small": {
+    "bbox": [
+      2354.2,
+      1862.44,
+      2635.04,
+      2718.5
+    ],
+    "contacts": 2,
+    "leads": 2,
+    "ok": true,
+    "roles": [
+      null,
+      null
+    ],
+    "sha": "00a0b1c8c80385ab",
+    "verts": 26
+  },
+  "fet3/elongated": {
+    "bbox": [
+      2774.95,
+      1322.56,
+      3066.11,
+      3671.2
+    ],
+    "contacts": 3,
+    "leads": 3,
+    "ok": true,
+    "roles": [
+      null,
+      null,
+      null
+    ],
+    "sha": "1725cf5ba84e02ef",
+    "verts": 30
+  },
+  "fet3/equilateral": {
+    "bbox": [
+      2714.95,
+      1117.54,
+      3824.66,
+      3377.3
+    ],
+    "contacts": 3,
+    "leads": 3,
+    "ok": true,
+    "roles": [
+      null,
+      null,
+      null
+    ],
+    "sha": "b248f5ef1cde9466",
+    "verts": 30
+  },
+  "fet3/right": {
+    "bbox": [
+      1117.58,
+      2607.4,
+      3640.22,
+      3796.99
+    ],
+    "contacts": 3,
+    "leads": 3,
+    "ok": true,
+    "roles": [
+      null,
+      null,
+      null
+    ],
+    "sha": "3c593423d649b6a5",
+    "verts": 34
+  },
+  "fet3/skewed": {
+    "bbox": [
+      2781.62,
+      1440.11,
+      3702.98,
+      3080.86
+    ],
+    "contacts": 3,
+    "leads": 3,
+    "ok": true,
+    "roles": [
+      null,
+      null,
+      null
+    ],
+    "sha": "a01564a2e1d75152",
+    "verts": 30
+  },
+  "fet3/small": {
+    "bbox": [
+      2584.95,
+      1867.13,
+      3109.15,
+      2905.93
+    ],
+    "contacts": 3,
+    "leads": 3,
+    "ok": true,
+    "roles": [
+      null,
+      null,
+      null
+    ],
+    "sha": "0266e746134a5214",
+    "verts": 30
+  },
+  "fetn/elongated": {
+    "bbox": [
+      2774.95,
+      1322.56,
+      2825.05,
+      2603.5
+    ],
+    "contacts": 2,
+    "leads": 2,
+    "ok": true,
+    "roles": [
+      null,
+      null
+    ],
+    "sha": "fa9f23bd4885e7fe",
+    "verts": 20
+  },
+  "fetn/equilateral": {
+    "bbox": [
+      2714.95,
+      1117.54,
+      2765.05,
+      2978.05
+    ],
+    "contacts": 2,
+    "leads": 2,
+    "ok": true,
+    "roles": [
+      null,
+      null
+    ],
+    "sha": "495bd920b1e6cf81",
+    "verts": 20
+  },
+  "fetn/right": {
+    "bbox": [
+      2511.68,
+      2426.44,
+      3640.22,
+      3796.99
+    ],
+    "contacts": 2,
+    "leads": 2,
+    "ok": true,
+    "roles": [
+      null,
+      null
+    ],
+    "sha": "d10ce0661f4395cc",
+    "verts": 24
+  },
+  "fetn/skewed": {
+    "bbox": [
+      2781.62,
+      1440.11,
+      2831.72,
+      2661.0
+    ],
+    "contacts": 2,
+    "leads": 2,
+    "ok": true,
+    "roles": [
+      null,
+      null
+    ],
+    "sha": "282e7969fbb9bfd3",
+    "verts": 20
+  },
+  "fetn/small": {
+    "bbox": [
+      2584.95,
+      1867.13,
+      2635.05,
+      2718.5
+    ],
+    "contacts": 2,
+    "leads": 2,
+    "ok": true,
+    "roles": [
+      null,
+      null
+    ],
+    "sha": "40aaab580a6cda75",
+    "verts": 20
+  },
+  "hall/elongated": {
+    "bbox": [
+      1322.64,
+      1322.64,
+      4277.36,
+      3767.36
+    ],
+    "contacts": 6,
+    "leads": 6,
+    "ok": true,
+    "roles": [
+      "I-",
+      "I+",
+      "V1+",
+      "V1-",
+      "V2+",
+      "V2-"
+    ],
+    "sha": "abfc4ed80bf38184",
+    "verts": 60
+  },
+  "hall/equilateral": {
+    "bbox": [
+      1117.6,
+      1117.6,
+      4362.4,
+      4298.09
+    ],
+    "contacts": 6,
+    "leads": 6,
+    "ok": true,
+    "roles": [
+      "I-",
+      "I+",
+      "V1+",
+      "V1-",
+      "V2+",
+      "V2-"
+    ],
+    "sha": "be169d1e0f6c9b01",
+    "verts": 60
+  },
+  "hall/right": {
+    "bbox": [
+      1572.26,
+      1280.35,
+      3792.54,
+      3849.25
+    ],
+    "contacts": 6,
+    "leads": 6,
+    "ok": true,
+    "roles": [
+      "I-",
+      "I+",
+      "V1+",
+      "V1-",
+      "V2+",
+      "V2-"
+    ],
+    "sha": "05473b241e81ec03",
+    "verts": 68
+  },
+  "hall/skewed": {
+    "bbox": [
+      1440.19,
+      1440.19,
+      4059.8,
+      3699.8
+    ],
+    "contacts": 6,
+    "leads": 6,
+    "ok": true,
+    "roles": [
+      "I-",
+      "I+",
+      "V1+",
+      "V1-",
+      "V2+",
+      "V2-"
+    ],
+    "sha": "6d0a93257100b779",
+    "verts": 60
+  },
+  "hall/small": {
+    "bbox": [
+      1867.27,
+      1867.27,
+      3352.73,
+      3322.73
+    ],
+    "contacts": 6,
+    "leads": 6,
+    "ok": true,
+    "roles": [
+      "I-",
+      "I+",
+      "V1+",
+      "V1-",
+      "V2+",
+      "V2-"
+    ],
+    "sha": "9e8d70dccb0e457f",
+    "verts": 60
+  },
+  "hallbar/elongated": {
+    "msg": "flake too small/narrow for a Hall bar (needs a large area)",
+    "ok": false
+  },
+  "hallbar/equilateral": {
+    "bbox": [
+      1237.6,
+      1126.6,
+      4242.4,
+      4067.4
+    ],
+    "contacts": 4,
+    "leads": 4,
+    "ok": true,
+    "roles": [
+      "I1",
+      "I2",
+      "V1",
+      "V2"
+    ],
+    "sha": "4f495860ecfb6a1a",
+    "verts": 40
+  },
+  "hallbar/right": {
+    "bbox": [
+      1737.98,
+      1454.53,
+      3641.46,
+      3771.39
+    ],
+    "contacts": 4,
+    "leads": 4,
+    "ok": true,
+    "roles": [
+      "I1",
+      "I2",
+      "V1",
+      "V2"
+    ],
+    "sha": "cb0a01a06c12fe2a",
+    "verts": 40
+  },
+  "hallbar/skewed": {
+    "bbox": [
+      1647.69,
+      1449.19,
+      3852.3,
+      3631.14
+    ],
+    "contacts": 4,
+    "leads": 4,
+    "ok": true,
+    "roles": [
+      "I1",
+      "I2",
+      "V1",
+      "V2"
+    ],
+    "sha": "b3b99d1389e573ef",
+    "verts": 40
+  },
+  "hallbar/small": {
+    "bbox": [
+      1922.27,
+      1876.27,
+      3297.73,
+      3222.39
+    ],
+    "contacts": 4,
+    "leads": 4,
+    "ok": true,
+    "roles": [
+      "I1",
+      "I2",
+      "V1",
+      "V2"
+    ],
+    "sha": "5088ae2622f2cd97",
+    "verts": 40
+  },
+  "rect_bar/elongated": {
+    "bbox": [
+      1556.64,
+      2509.0,
+      4043.36,
+      2553.0
+    ],
+    "contacts": 2,
+    "leads": 2,
+    "ok": true,
+    "roles": [
+      "I1",
+      "I2"
+    ],
+    "sha": "928af0473ba81176",
+    "verts": 20
+  },
+  "rect_bar/equilateral": {
+    "bbox": [
+      1199.2,
+      2509.0,
+      4280.8,
+      2614.6
+    ],
+    "contacts": 2,
+    "leads": 2,
+    "ok": true,
+    "roles": [
+      "I1",
+      "I2"
+    ],
+    "sha": "067b30144da4ec06",
+    "verts": 20
+  },
+  "rect_bar/right": {
+    "bbox": [
+      1747.01,
+      1753.62,
+      3660.09,
+      3509.18
+    ],
+    "contacts": 2,
+    "leads": 2,
+    "ok": true,
+    "roles": [
+      "I1",
+      "I2"
+    ],
+    "sha": "44c7c20308074a34",
+    "verts": 20
+  },
+  "rect_bar/skewed": {
+    "bbox": [
+      1635.19,
+      2509.0,
+      3864.8,
+      2545.67
+    ],
+    "contacts": 2,
+    "leads": 2,
+    "ok": true,
+    "roles": [
+      "I1",
+      "I2"
+    ],
+    "sha": "310041c446506e83",
+    "verts": 20
+  },
+  "rect_bar/small": {
+    "bbox": [
+      1916.77,
+      2509.0,
+      3303.23,
+      2549.33
+    ],
+    "contacts": 2,
+    "leads": 2,
+    "ok": true,
+    "roles": [
+      "I1",
+      "I2"
+    ],
+    "sha": "d39b096765e382de",
+    "verts": 20
+  },
+  "ribbon/elongated": {
+    "bbox": [
+      1556.64,
+      2509.0,
+      4043.36,
+      2553.0
+    ],
+    "contacts": 2,
+    "leads": 2,
+    "ok": true,
+    "roles": [
+      "I1",
+      "I2"
+    ],
+    "sha": "5a952a1c6485e86d",
+    "verts": 20
+  },
+  "ribbon/equilateral": {
+    "bbox": [
+      1199.2,
+      2509.0,
+      4280.8,
+      2614.6
+    ],
+    "contacts": 2,
+    "leads": 2,
+    "ok": true,
+    "roles": [
+      "I1",
+      "I2"
+    ],
+    "sha": "3019afddde08487d",
+    "verts": 20
+  },
+  "ribbon/right": {
+    "bbox": [
+      1747.01,
+      1753.62,
+      3660.09,
+      3509.18
+    ],
+    "contacts": 2,
+    "leads": 2,
+    "ok": true,
+    "roles": [
+      "I1",
+      "I2"
+    ],
+    "sha": "2894d78a288199c3",
+    "verts": 20
+  },
+  "ribbon/skewed": {
+    "bbox": [
+      1635.19,
+      2509.0,
+      3864.8,
+      2545.67
+    ],
+    "contacts": 2,
+    "leads": 2,
+    "ok": true,
+    "roles": [
+      "I1",
+      "I2"
+    ],
+    "sha": "d33ff15c683149f4",
+    "verts": 20
+  },
+  "ribbon/small": {
+    "bbox": [
+      1916.77,
+      2509.0,
+      3303.23,
+      2549.33
+    ],
+    "contacts": 2,
+    "leads": 2,
+    "ok": true,
+    "roles": [
+      "I1",
+      "I2"
+    ],
+    "sha": "d134417fc94eed64",
+    "verts": 20
+  }
+}

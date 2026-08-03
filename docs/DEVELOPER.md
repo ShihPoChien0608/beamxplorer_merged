@@ -188,12 +188,33 @@ The checks are deliberately separate from the code they police:
 | Stand-alone invariant | `tests/test_standalone.py` | An engine module reaching outside the package. |
 | Pattern registry | `recognize._check_pattern_registry` | The GUI and engine disagreeing about patterns. |
 | Device DRC | `electrodes/drc.py` | A device shorting its own terminals. |
+| Golden geometry | `electrodes/golden.py` | Generated geometry changing by accident. |
 | Layout budget | `tests/test_gui_layout.py` | A tab that silently does not fit. |
 
 The DRC runs in three places: inside `_gen_hall` (refuse before routing), inside
 `recognize._diagnose_collisions` (explain a failure), and at **GDS export**, which warns
 and asks rather than blocking — `Force` deliberately emits touching leads, so a hard
 refusal there would train people to route around the check.
+
+#### If you change deterministic geometry, expect the golden corpus to fail
+
+`tests/test_golden_geometry.py` pins a fixed corpus of (pattern, triangle) cases to
+fingerprints in `tests/data/golden_geometry.json`. **A failure is not automatically a bug**
+— it says the geometry moved, and asks you to confirm that was intended:
+
+```bash
+BX_UPDATE_GOLDEN=1 python -m pytest tests/test_golden_geometry.py
+```
+
+then commit the diff, which becomes a readable record of what your change did to every
+pattern. Records carry terminal counts, roles, vertex count and bounding box alongside the
+hash, so a failure says *"hall/equilateral: contacts 6 -> 4"* rather than *"sha mismatch"*.
+
+Two rules for the corpus itself. The triangles are **literal**, never drawn from a seeded
+RNG — a change in numpy's random stream would silently redefine what is being tested. And
+the corpus runs with the routing timeout **disabled**, because a deadline makes the result
+depend on how busy the machine is. A new etch shape joins the corpus automatically and
+fails until it is recorded; an unrecorded pattern is an unwatched one.
 
 `drc.check_device(result, clearance=0.0)` is pure geometry over a §2.2 dict and returns
 `Violation(kind, i, j, point, desc)` records. Pass the process min-gap as `clearance` to ask

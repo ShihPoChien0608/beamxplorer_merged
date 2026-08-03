@@ -128,10 +128,11 @@ Last updated after the editor hotkeys (`fafb406`).
   after the sample is unmounted.
 
 ### Remaining future-proofing (proposed, NOT started)
-- **Golden-geometry corpus.** Hash generated polys per (pattern, triangle) over a fixed
-  corpus. The Hall fix changed geometry for every hall device and nothing noticed either
-  way; a golden hash flags that on the day it happens and makes MATLAB-parity ports
-  checkable instead of arguable.
+- ~~Golden-geometry corpus~~ — **done**: `electrodes/golden.py` +
+  `tests/data/golden_geometry.json` (45 cases, 9 patterns x 5 literal triangles).
+  Re-record intentional changes with `BX_UPDATE_GOLDEN=1 pytest
+  tests/test_golden_geometry.py` and commit the diff. Verified non-vacuous: perturbing
+  `_gen_hall`'s 0.6 depth to 0.55 fails exactly the 3 hall cases where that constant binds.
 - **`ProcessProfile` in µm.** Min feature, min gap, pad size/pitch, overhang are scattered
   kwargs + GUI fields. One profile resolved once to px would let 405 nm lift-off and e-beam
   be swapped without hunting constants — and it is what the DRC needs as input.
