@@ -1351,7 +1351,7 @@ def _gen_hall(v, pads, wire_px, gap_px, overhang_px, wide_mult, obstacles=None,
     """Hall bar: 1 longitudinal pair (current) + 2 transverse pairs (Hall voltage)
     = 6 electrodes along the flake's longest-edge axis; each greedily routed to its
     nearest unused outward pad, gradually widening, guaranteed not to touch."""
-    from .geometry import offset_polyline
+    from .geometry import offset_polyline, polygons_overlap
     v = np.asarray(v, float); cen = v.mean(0); W = wire_px; wire_w = W / 2.0
     edges = _triangle_edges(v)
     le = max(edges, key=lambda e: e["length"])
@@ -1363,6 +1363,35 @@ def _gen_hall(v, pads, wire_px, gap_px, overhang_px, wide_mult, obstacles=None,
     fail = lambda m: {"contacts": [], "leads": [], "pads": [], "used": [], "etch": [],
                       "msg": m}
 
+    # Contact depths: 0.6/0.8 of the transverse extent is the DESIRED penetration, but two
+    # contacts that meet inside the flake galvanically short their terminals -- a shorted
+    # V+/V- pair still routes, still exports, and produces a "Hall voltage" that is a
+    # measurement of the metal. Uncapped, 0.8*Wd from BOTH faces at the same station always
+    # overlaps (1.6*Wd > Wd, on every flake), so cap each depth to keep at least ``clr`` of
+    # bare flake between facing stripes and clear of the probe stations, and refuse when no
+    # usable depth remains.
+    #
+    # NB the two constants are NOT equivalent survivors of this cap:
+    #   * 0.6 still binds -- it is the answer whenever Wd <= 0.5*L (aspect >= 2:1, the regime a
+    #     Hall bar is actually for), so elongated flakes keep the original longitudinal depth.
+    #   * 0.8 can NEVER bind. (Wd - clr)/2 < 0.5*Wd < 0.8*Wd for every flake and every clr, so
+    #     the transverse depth is always "midline minus a gap". Two probes facing each other
+    #     across a width Wd cannot each be 0.8*Wd deep, at any aspect ratio -- so 0.8 is kept
+    #     only as a record of the intended penetration, not as a reachable value. That it is
+    #     unreachable *by construction* is the tell that the original spec meant something
+    #     else here (staggered +/- stations, or a fraction of a half-width, not the full one).
+    # MATLAB parity for this is UNVERIFIED: the frozen reference (auto_pattern) is only
+    # reachable from the rig/Nanyte profile and no .m source is vendored here, so the intent
+    # behind 0.6/0.8 could not be checked. Re-check there before re-tuning these.
+    clr = max(gap_px, wire_w)
+    fmin, fmax = min(frac), max(frac)
+    d_long = min(Wd * 0.6, (L - clr) / 2.0,
+                 fmin * L - wire_w - clr,             # stop short of the first probe station
+                 (1.0 - fmax) * L - wire_w - clr)     # ...and of the last, from the far end
+    d_trans = min(Wd * 0.8, (Wd - clr) / 2.0)         # facing probes stop clear of the middle
+    if d_long < wire_w or d_trans < wire_w:
+        return fail("flake too small for non-overlapping Hall contacts")
+
     specs0, contacts = [], []
 
     def add(anchor, outdir, depth):
@@ -1370,12 +1399,21 @@ def _gen_hall(v, pads, wire_px, gap_px, overhang_px, wide_mult, obstacles=None,
         inner = anchor - depth * np.asarray(outdir, float)
         contacts.append(offset_polyline(np.vstack([inner, anchor]), wire_w))
 
-    add(cen + umin * axis, -axis, Wd * 0.6)      # longitudinal ends (current)
-    add(cen + umax * axis, axis, Wd * 0.6)
+    add(cen + umin * axis, -axis, d_long)        # longitudinal ends (current)
+    add(cen + umax * axis, axis, d_long)
     for f in frac:                               # transverse probes (Hall voltage)
         base = cen + (umin + f * L) * axis
-        add(base + wmax * trans, trans, Wd * 0.8)
-        add(base + wmin * trans, -trans, Wd * 0.8)
+        add(base + wmax * trans, trans, d_trans)
+        add(base + wmin * trans, -trans, d_trans)
+
+    # Belt and braces: the caps above cover the default layout, but ``frac`` is caller-set
+    # (two stations closer than a wire width would still collide), so verify pairwise and
+    # refuse rather than ship a short.
+    for i in range(len(contacts)):
+        for j in range(i + 1, len(contacts)):
+            if (contacts[i] is None or contacts[j] is None
+                    or polygons_overlap(contacts[i], contacts[j], 0.0)):
+                return fail("Hall contacts would overlap on this flake")
 
     # GLOBAL min-length matching (non-crossing) instead of the old per-contact nearest greedy.
     asg = _assign_star([a for a, _ in specs0], [o for _, o in specs0], pads)
