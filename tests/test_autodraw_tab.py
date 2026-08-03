@@ -140,6 +140,7 @@ def tab(cockpit):
     t._align_bright.set(True)
     t._align_view_only.set(False)
     t._align_marks_var.set(False)
+    t._slice_var.set(False)
     t._find_min.set("2")
     t._find_max.set("0")
     t._find_cls.set("")
@@ -799,6 +800,46 @@ def test_the_exported_file_uses_the_reassigned_layer(tab, cockpit, monkeypatch,
     layers = {rec[0] for rec in gx.read_gds(str(out))}
     assert 42 in layers, f"the reassigned lead layer is missing: {layers}"
     assert 6 not in layers, "the default lead layer should be gone"
+
+
+def test_slicing_writes_one_gds_per_device_with_local_marks(tab, cockpit, monkeypatch,
+                                                            tmp_path):
+    """Slicing mode: each device becomes its own <name>_devN.gds so the litho tool can
+    expose them separately, and (with marks on) each slice carries its own local cross
+    fiducials (GDS layer 63) for per-area alignment."""
+    app, root = cockpit
+    out = tmp_path / "chip.gds"
+    _no_dialogs(tab, monkeypatch, out)
+    tab._devices = [_device(tab, edited=False), _device(tab, edited=False)]
+    tab._slice_var.set(True)
+    tab._align_marks_var.set(True)
+    done = []
+    monkeypatch.setattr(tab, "_exported", lambda r: done.append(r))
+    tab._export_gds()
+    _pump(root, lambda: done, what="sliced gds export")
+
+    paths, _counts = done[0]
+    assert isinstance(paths, (list, tuple)) and len(paths) == 2, paths
+    for p in paths:
+        assert __import__("os").path.exists(p), p
+        layers = {rec[0] for rec in gx.read_gds(p)}
+        assert 63 in layers, f"each slice must carry its local alignment marks: {layers}"
+
+
+def test_slicing_off_writes_a_single_file(tab, cockpit, monkeypatch, tmp_path):
+    """Default (unsliced) export is one file -- the historical shape -- so callers that
+    expect (path, counts) are unaffected."""
+    app, root = cockpit
+    out = tmp_path / "chip.gds"
+    _no_dialogs(tab, monkeypatch, out)
+    tab._devices = [_device(tab, edited=False), _device(tab, edited=False)]
+    tab._slice_var.set(False)
+    done = []
+    monkeypatch.setattr(tab, "_exported", lambda r: done.append(r))
+    tab._export_gds()
+    _pump(root, lambda: done, what="single gds export")
+    path, _counts = done[0]
+    assert not isinstance(path, (list, tuple)) and out.exists()
 
 
 def test_pad_overlay_merges_onto_the_contact_layer(tab, cockpit, monkeypatch, tmp_path):

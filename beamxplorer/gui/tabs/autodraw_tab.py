@@ -820,6 +820,18 @@ class AutoDrawTab(Tab):
         ttk.Checkbutton(sec.body, text="Also add local marks around each device",
                         variable=self._align_marks_var,
                         style="TCheckbutton").pack(anchor="w", pady=(T.PAD_S, 0))
+        # Slice each device into its OWN GDS file, so the litho tool exposes them
+        # separately -- each re-registered to its local marks. This is how per-area
+        # local alignment bounds placement error to the local marks instead of the
+        # whole field. Pairs naturally with the marks above.
+        self._slice_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(sec.body, text="Export one file per device (for separate "
+                        "exposure / local alignment)", variable=self._slice_var,
+                        style="TCheckbutton").pack(anchor="w", pady=(T.PAD_S, 0))
+        ttk.Label(sec.body, text="Slicing writes <name>_dev1.gds, _dev2.gds … — turn "
+                  "on the local marks so each slice carries its own fiducials.",
+                  style="Muted.TLabel", wraplength=240,
+                  justify="left").pack(anchor="w", pady=(T.PAD_S, 0))
 
     def _gen_align(self):
         """Threshold the image into alignment-layer outlines (blank = Otsu auto)."""
@@ -2135,21 +2147,31 @@ class AutoDrawTab(Tab):
         # fiducials around each device.
         align_polys = list(self._align_polys) or None
         align_marks = bool(self._align_marks_var.get())
+        # Slice one GDS file per device (only meaningful when there ARE devices).
+        slice_devices = bool(self._slice_var.get()) and bool(self._devices)
         self._set_status("Writing GDS…", T.AMBER)
 
         def build():
             return gx.export_gds(path, sets, ppu, targets=targets,
                                  align_polys=align_polys, align_marks=align_marks,
+                                 slice_devices=slice_devices,
                                  layer_map=lm, cell_name="AUTODRAW")
 
         self.bridge.run_compute(build, on_done=self._exported,
                                 on_error=self._export_failed)
 
     def _exported(self, result):
-        path, counts = result
+        # export_gds returns (path, counts), or ([paths], counts) when sliced.
+        paths, counts = result
         summary = ", ".join(f"{k} x{v}" for k, v in sorted(counts.items()))
-        self._set_status(f"Exported GDS — {summary}", T.GREEN)
-        self.bridge.log(f"Exported GDS ({summary}) -> {path}")
+        if isinstance(paths, (list, tuple)):
+            self._set_status(f"Exported {len(paths)} sliced GDS files — {summary}",
+                             T.GREEN)
+            self.bridge.log(f"Exported {len(paths)} device files ({summary}); "
+                            f"first: {paths[0] if paths else '(none)'}")
+        else:
+            self._set_status(f"Exported GDS — {summary}", T.GREEN)
+            self.bridge.log(f"Exported GDS ({summary}) -> {paths}")
 
     def _export_failed(self, msg):
         self._set_status("GDS export failed", T.RED)
